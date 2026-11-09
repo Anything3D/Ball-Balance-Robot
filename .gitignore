@@ -1,0 +1,33 @@
+# ESP-IDF Build & Generated Files
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+*.bin
+*.elf
+*.map
+
+# Python / Host Tools
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local / Sensitive Overrides
+config_local.h
+*.secret
+*.key
+.env
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+dependencies.lock
