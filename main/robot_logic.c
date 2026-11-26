@@ -23,11 +23,11 @@
 // ============================================================================
 // DEFAULT TUNING PARAMETERS (Millimeter & Physical Velocity Units)
 // ============================================================================
-#define PID_KP_DEF        0.024f
-#define PID_KI_DEF        0.0025f
-#define PID_KD_DEF        0.034f
-#define PID_MAX_TILT_DEF  1.60f
-#define PID_INTEGRAL_MAX  80.0f  // mm*s (contributes at most ~0.8° tilt)
+#define PID_KP_DEF        0.026f
+#define PID_KI_DEF        0.0035f
+#define PID_KD_DEF        0.038f
+#define PID_MAX_TILT_DEF  1.65f
+#define PID_INTEGRAL_MAX  80.0f  // mm*s
 
 static uint8_t *preview_bmp_buf = NULL;
 static const size_t preview_bmp_size = 54 + PREVIEW_W * PREVIEW_H * 3;
@@ -114,6 +114,7 @@ static bool level_map_dirty = false;
 // Path generator phase and waypoints
 static float path_time = 0.0f;
 static int path_wp_idx = 0;
+static volatile bool path_needs_sync = true;
 
 // Calibration & Machine Learning System Identification State Machine
 typedef enum {
@@ -291,8 +292,8 @@ static int get_spatial_sector(float x, float y) {
 //   center weight fades out from r=0 to r=45mm, outer weight is interpolated
 //   between the two nearest compass directions.
 // =========================================================================
-#define LEVEL_MAP_LIMIT_DEG 0.45f
-#define OUTER_SECTOR_WARP_LIMIT_DEG 0.15f
+#define LEVEL_MAP_LIMIT_DEG 0.85f
+#define OUTER_SECTOR_WARP_LIMIT_DEG 0.25f
 
 static const float NOMINAL_SEC_TX[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 static const float NOMINAL_SEC_TY[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -336,7 +337,7 @@ static void level_map_eval(float x, float y, float *lx, float *ly) {
     *ly = sy;
 }
 
-static float learned_breakaway_deg = 0.62f; // Trained stiction breakaway tilt (deg) from 6,133 hardware frames
+static float learned_breakaway_deg = 0.28f; // Calibrated acrylic static friction breakaway tilt (deg)
 
 static void level_map_eval_params(float x, float y, float *lx, float *ly, float *brk_mult, float *max_spd) {
     float w[9];
@@ -350,8 +351,8 @@ static void level_map_eval_params(float x, float y, float *lx, float *ly, float 
     }
     if (lx) *lx = sx;
     if (ly) *ly = sy;
-    if (brk_mult) *brk_mult = (sbrk < 0.95f) ? 1.0f : ((sbrk > 1.25f) ? 1.25f : sbrk);
-    if (max_spd)  *max_spd  = (sspd < 16.0f) ? 16.0f : ((sspd > 26.0f) ? 26.0f : sspd);
+    if (brk_mult) *brk_mult = (sbrk < 0.95f) ? 1.0f : ((sbrk > 1.30f) ? 1.30f : sbrk);
+    if (max_spd)  *max_spd  = (sspd < 26.0f) ? 26.0f : ((sspd > 58.0f) ? 58.0f : sspd);
 }
 
 static void level_map_regularize_sectors(void) {
@@ -426,7 +427,7 @@ static void spatial_sectors_save_nvs(void) {
         nvs_set_i32(my_handle, "auto_kp", (int32_t)(pid_kp * 10000.0f));
         nvs_set_i32(my_handle, "brk_deg", (int32_t)(learned_breakaway_deg * 1000.0f));
         nvs_set_u32(my_handle, "lvl_upd", level_map_updates);
-        nvs_set_i32(my_handle, "map_ver", 13);
+        nvs_set_i32(my_handle, "map_ver", 15);
         nvs_commit(my_handle);
         nvs_close(my_handle);
         ESP_LOGI("ROBOT_SPATIAL", "Spatial grid & mistake memory saved to NVS (Kd=%.3f, brkAway=%.2f, updates=%lu)",
@@ -440,14 +441,16 @@ static void spatial_sectors_load_nvs(void) {
     total_trials_count = 0;
     total_success_count = 0;
     total_mistakes_count = 0;
-    pid_kd = 0.036f;
-    pid_kp = 0.026f;
-    learned_breakaway_deg = 0.62f;
+    pid_kd = PID_KD_DEF;
+    pid_kp = PID_KP_DEF;
+    pid_ki = PID_KI_DEF;
+    pid_max_tilt = PID_MAX_TILT_DEF;
+    learned_breakaway_deg = 0.28f;
     for (int i = 0; i < 9; i++) {
         spatial_sectors[i].bias_tx = NOMINAL_SEC_TX[i];
         spatial_sectors[i].bias_ty = NOMINAL_SEC_TY[i];
-        spatial_sectors[i].max_approach_spd = 21.0f;
-        spatial_sectors[i].brake_gain_mult = 1.08f;
+        spatial_sectors[i].max_approach_spd = 42.0f;
+        spatial_sectors[i].brake_gain_mult = 1.00f;
     }
     nvs_handle_t my_handle;
     if (nvs_open("robot_spatial", NVS_READONLY, &my_handle) == ESP_OK) {
@@ -457,13 +460,13 @@ static void spatial_sectors_load_nvs(void) {
         if (nvs_get_u32(my_handle, "lvl_upd", &lupd) == ESP_OK) level_map_updates = lupd;
 
         int32_t akd = 0, akp = 0, bdeg = 0;
-        if (nvs_get_i32(my_handle, "auto_kd", &akd) == ESP_OK && akd >= 260 && akd <= 420) {
+        if (nvs_get_i32(my_handle, "auto_kd", &akd) == ESP_OK && akd >= 200 && akd <= 550) {
             pid_kd = (float)akd / 10000.0f;
         }
-        if (nvs_get_i32(my_handle, "auto_kp", &akp) == ESP_OK && akp >= 180 && akp <= 340) {
+        if (nvs_get_i32(my_handle, "auto_kp", &akp) == ESP_OK && akp >= 180 && akp <= 650) {
             pid_kp = (float)akp / 10000.0f;
         }
-        if (nvs_get_i32(my_handle, "brk_deg", &bdeg) == ESP_OK && bdeg >= 450 && bdeg <= 820) {
+        if (nvs_get_i32(my_handle, "brk_deg", &bdeg) == ESP_OK && bdeg >= 150 && bdeg <= 500) {
             learned_breakaway_deg = (float)bdeg / 1000.0f;
         }
         for (int i = 0; i < 9; i++) {
@@ -478,7 +481,7 @@ static void spatial_sectors_load_nvs(void) {
 
             int32_t vx = (int32_t)(NOMINAL_SEC_TX[i] * 1000.0f);
             int32_t vy = (int32_t)(NOMINAL_SEC_TY[i] * 1000.0f);
-            int32_t vspd = 21000, vbrk = 1080;
+            int32_t vspd = 42000, vbrk = 1000;
             uint32_t nt = 0, ns = 0, nm = 0;
             if (nvs_get_i32(my_handle, kx, &vx) == ESP_OK) spatial_sectors[i].bias_tx = (float)vx / 1000.0f;
             if (nvs_get_i32(my_handle, ky, &vy) == ESP_OK) spatial_sectors[i].bias_ty = (float)vy / 1000.0f;
@@ -488,17 +491,20 @@ static void spatial_sectors_load_nvs(void) {
             if (nvs_get_u32(my_handle, ks, &ns) == ESP_OK) spatial_sectors[i].successes = (uint16_t)ns;
             if (nvs_get_u32(my_handle, km, &nm) == ESP_OK) spatial_sectors[i].mistakes = (uint16_t)nm;
 
-            if (spatial_sectors[i].max_approach_spd < 16.0f || spatial_sectors[i].max_approach_spd > 26.0f) {
-                spatial_sectors[i].max_approach_spd = 21.0f;
+            if (spatial_sectors[i].max_approach_spd < 26.0f || spatial_sectors[i].max_approach_spd > 58.0f) {
+                spatial_sectors[i].max_approach_spd = 42.0f;
             }
-            if (spatial_sectors[i].brake_gain_mult < 0.95f || spatial_sectors[i].brake_gain_mult > 1.25f) {
-                spatial_sectors[i].brake_gain_mult = 1.08f;
+            if (spatial_sectors[i].brake_gain_mult < 0.95f || spatial_sectors[i].brake_gain_mult > 1.30f) {
+                spatial_sectors[i].brake_gain_mult = 1.00f;
             }
-            if (mver < 13) {
+            if (mver < 15) {
                 spatial_sectors[i].bias_tx = NOMINAL_SEC_TX[i];
                 spatial_sectors[i].bias_ty = NOMINAL_SEC_TY[i];
-                spatial_sectors[i].max_approach_spd = 24.0f;
-                spatial_sectors[i].brake_gain_mult = 1.05f;
+                spatial_sectors[i].max_approach_spd = 36.0f;
+                spatial_sectors[i].brake_gain_mult = 1.02f;
+                spatial_sectors[i].trials = 0;
+                spatial_sectors[i].successes = 0;
+                spatial_sectors[i].mistakes = 0;
             }
             total_trials_count += spatial_sectors[i].trials;
             total_success_count += spatial_sectors[i].successes;
@@ -506,10 +512,12 @@ static void spatial_sectors_load_nvs(void) {
         }
         level_map_regularize_sectors();
         nvs_close(my_handle);
-        if (mver < 13) {
-            pid_kp = 0.025f;
-            pid_kd = 0.036f;
-            learned_breakaway_deg = 0.18f;
+        if (mver < 15) {
+            pid_kp = PID_KP_DEF;
+            pid_kd = PID_KD_DEF;
+            pid_ki = PID_KI_DEF;
+            pid_max_tilt = PID_MAX_TILT_DEF;
+            learned_breakaway_deg = 0.28f;
             ml_model.theta_rad = 0.0f;
             spatial_sectors_save_nvs();
         }
@@ -519,12 +527,16 @@ static void spatial_sectors_load_nvs(void) {
 }
 
 static void spatial_sectors_reset(void) {
-    learned_breakaway_deg = 0.62f;
+    learned_breakaway_deg = 0.28f;
+    pid_kp = PID_KP_DEF;
+    pid_kd = PID_KD_DEF;
+    pid_ki = PID_KI_DEF;
+    pid_max_tilt = PID_MAX_TILT_DEF;
     for (int i = 0; i < 9; i++) {
         spatial_sectors[i].bias_tx = NOMINAL_SEC_TX[i];
         spatial_sectors[i].bias_ty = NOMINAL_SEC_TY[i];
-        spatial_sectors[i].max_approach_spd = 21.0f;
-        spatial_sectors[i].brake_gain_mult = 1.08f;
+        spatial_sectors[i].max_approach_spd = 42.0f;
+        spatial_sectors[i].brake_gain_mult = 1.00f;
         spatial_sectors[i].trials = 0;
         spatial_sectors[i].successes = 0;
         spatial_sectors[i].mistakes = 0;
@@ -799,6 +811,7 @@ static esp_err_t joystick_handler(httpd_req_t *req) {
                 steppers_set_motion_command(system_state, current_mode, 0, 0, 0, step_mult);
             }
             // 2. ENABLE & STAND UP: Power on motor drivers & raise platform 50mm to center
+            // Preserve learned persistent spatial level map from NVS!
             else if (strcmp(type->valuestring, "enable_standup") == 0) {
                 steppers_enable_and_standup(step_mult);
                 strncpy(system_state, "ready", sizeof(system_state)-1);
@@ -806,23 +819,20 @@ static esp_err_t joystick_handler(httpd_req_t *req) {
                 z_height_offset = 0.0f;
                 manual_tilt_x = 0.0f;
                 manual_tilt_y = 0.0f;
-                auto_tilt_x = 0.0f;
-                auto_tilt_y = 0.0f;
+                auto_tilt_x = spatial_sectors[0].bias_tx;
+                auto_tilt_y = spatial_sectors[0].bias_ty;
                 target_x_mm = 0.0f;
                 target_y_mm = 0.0f;
                 integral_err_x = 0.0f;
                 integral_err_y = 0.0f;
-                for (int i = 0; i < 9; i++) {
-                    spatial_sectors[i].bias_tx = NOMINAL_SEC_TX[i];
-                    spatial_sectors[i].bias_ty = NOMINAL_SEC_TY[i];
-                }
-                ml_model.g_bias[0] = 0.0f;
-                ml_model.g_bias[1] = 0.0f;
+                ml_model.g_bias[0] = spatial_sectors[0].bias_tx;
+                ml_model.g_bias[1] = spatial_sectors[0].bias_ty;
                 ball_vel_x = 0.0f;
                 ball_vel_y = 0.0f;
                 prev_ball_valid = false;
                 calib_state = CALIB_IDLE;
                 strncpy(current_path, "center", sizeof(current_path)-1);
+                path_needs_sync = true;
                 steppers_set_motion_command(system_state, current_mode, 0, 0, 0, step_mult);
             }
             // 3. DISABLE MOTORS: Smoothly park to HOME_POSITION (-50mm) then cut coil current
@@ -970,24 +980,25 @@ static esp_err_t joystick_handler(httpd_req_t *req) {
                     snprintf(calib_status_msg, sizeof(calib_status_msg), "Testing %s tilt...", dir->valuestring);
                 }
             }
-            // 11. AUTONOMOUS PATH SELECTION (Keep Center, Circle, Triangle, Square, Figure-8, Star)
+            // 11. AUTONOMOUS PATH SELECTION (Keep Center, Circle, Triangle, Square, Figure-8, Star, Spiral)
+            // Keep learned integral/level equilibrium intact so orbits never drift off-center!
             else if (strcmp(type->valuestring, "auto_path") == 0 || strcmp(type->valuestring, "path") == 0) {
                 cJSON *p = cJSON_GetObjectItem(json, "path");
                 cJSON *r = cJSON_GetObjectItem(json, "radius");
                 cJSON *s = cJSON_GetObjectItem(json, "speed");
                 if (p && p->valuestring) {
-                    strncpy(current_path, p->valuestring, sizeof(current_path)-1);
-                    path_time = 0.0f;
-                    path_wp_idx = 0;
-                    integral_err_x = 0.0f;
-                    integral_err_y = 0.0f;
+                    if (strcmp(current_path, p->valuestring) != 0) {
+                        strncpy(current_path, p->valuestring, sizeof(current_path)-1);
+                        path_needs_sync = true;
+                        path_wp_idx = 0;
+                    }
                     if (strcmp(current_path, "center") == 0) {
                         target_x_mm = 0.0f;
                         target_y_mm = 0.0f;
                     }
                 }
-                if (r) path_radius_mm = (float)r->valuedouble;
-                if (s) path_speed_factor = (float)s->valuedouble;
+                if (r && r->valuedouble > 5.0) path_radius_mm = (float)r->valuedouble;
+                if (s && s->valuedouble > 0.1) path_speed_factor = (float)s->valuedouble;
             }
             // 12. CONTROLLER MODE (Adaptive ML vs Classic PID)
             else if (strcmp(type->valuestring, "ctrl_mode") == 0) {
@@ -1026,7 +1037,7 @@ static esp_err_t joystick_handler(httpd_req_t *req) {
                     steppers_set_motion_command(system_state, current_mode, manual_tilt_x, manual_tilt_y, z_height_offset, step_mult);
                 }
             }
-            // 15. OPERATING MODE SWITCH (Manual, Auto Balance, Circular Roll)
+            // 15. OPERATING MODE SWITCH (Manual, Auto Balance, and Closed-Loop Trick Shortcuts)
             else if (strcmp(type->valuestring, "mode_switch") == 0 || strcmp(type->valuestring, "mode") == 0) {
                 cJSON *m = cJSON_GetObjectItem(json, "mode");
                 if (!m) m = cJSON_GetObjectItem(json, "value");
@@ -1039,18 +1050,24 @@ static esp_err_t joystick_handler(httpd_req_t *req) {
                         auto_tilt_y = 0.0f;
                         z_height_offset = 0.0f;
                         steppers_set_motion_command(system_state, current_mode, 0.0f, 0.0f, 0.0f, step_mult);
+                    } else if (strcmp(m->valuestring, "circle") == 0 ||
+                               strcmp(m->valuestring, "spiral") == 0 ||
+                               strcmp(m->valuestring, "figure8") == 0 ||
+                               strcmp(m->valuestring, "square") == 0 ||
+                               strcmp(m->valuestring, "triangle") == 0 ||
+                               strcmp(m->valuestring, "star") == 0) {
+                        // Route top-panel trick buttons directly into closed-loop vision-guided trick tracking!
+                        strncpy(current_mode, "auto", sizeof(current_mode)-1);
+                        strncpy(current_path, m->valuestring, sizeof(current_path)-1);
+                        path_needs_sync = true;
+                        path_wp_idx = 0;
+                        steppers_set_motion_command(system_state, current_mode, auto_tilt_x, auto_tilt_y, z_height_offset, step_mult);
                     } else {
                         strncpy(current_mode, m->valuestring, sizeof(current_mode)-1);
                         if (strcmp(current_mode, "auto") == 0) {
-                            integral_err_x = 0.0f;
-                            integral_err_y = 0.0f;
-                            path_time = 0.0f;
+                            path_needs_sync = true;
                             path_wp_idx = 0;
                             steppers_set_motion_command(system_state, current_mode, auto_tilt_x, auto_tilt_y, z_height_offset, step_mult);
-                        } else if (strcmp(current_mode, "circle") == 0 ||
-                                   strcmp(current_mode, "spiral") == 0 ||
-                                   strcmp(current_mode, "figure8") == 0) {
-                            steppers_set_motion_command(system_state, current_mode, 0.0f, 0.0f, z_height_offset, step_mult);
                         } else {
                             prev_ball_valid = false;
                             auto_tilt_x = 0.0f;
@@ -1058,7 +1075,7 @@ static esp_err_t joystick_handler(httpd_req_t *req) {
                             steppers_set_motion_command(system_state, current_mode, manual_tilt_x, manual_tilt_y, z_height_offset, step_mult);
                         }
                     }
-                    ESP_LOGI("ROBOT_CTRL", "Mode changed to: %s", current_mode);
+                    ESP_LOGI("ROBOT_CTRL", "Mode changed to: %s (path=%s)", current_mode, current_path);
                 }
             }
             // 16. Z-HEIGHT DIRECT COMMAND
@@ -1251,30 +1268,28 @@ static void kalman_predict(kalman_state_t *kf, float eff_tilt_deg, float dt, boo
     if (!kf->initialized) return;
     if (dt <= 0.001f || dt > 0.2f) dt = 0.020f;
 
-    // Track physical stepper platform tilt (tau_act = 68ms hardware actuator lag)
-    float alpha_act = dt / (0.068f + dt);
+    // Track physical stepper platform tilt (tau_act = 35ms with analytical braking servo)
+    float alpha_act = dt / (0.035f + dt);
     kf->phys_tilt += alpha_act * (eff_tilt_deg - kf->phys_tilt);
 
-    // Hardware-identified physical acceleration including dynamic Coulomb friction:
-    const float G = 95.0f;
-    const float c = 0.24f;
-    float coul = (fabsf(kf->v) > 3.0f) ? (-0.16f * G * ((kf->v > 0.0f) ? 1.0f : -1.0f)) : 0.0f;
+    const float G = 93.0f;
+    const float c = 0.25f;
+    float coul = (fabsf(kf->v) > 3.0f) ? (-0.15f * G * ((kf->v > 0.0f) ? 1.0f : -1.0f)) : 0.0f;
     kf->last_a_model = G * kf->phys_tilt + coul - c * kf->v;
 
-    // Never inject open-loop tilt acceleration into velocity when camera is tracking!
     if (dead_reckon) {
         kf->p += kf->v * dt;
         kf->v *= 0.94f;
     } else {
-        kf->v *= 0.99f;
+        kf->v *= 0.995f;
     }
     if (kf->v >  350.0f) kf->v =  350.0f;
     if (kf->v < -350.0f) kf->v = -350.0f;
 
-    // Update 0.28s macro position anchor & macro velocity (immune to 1px camera noise & parallax)
-    float alpha_anc = dt / (0.28f + dt);
+    // 0.25s macro position anchor & macro velocity
+    float alpha_anc = dt / (0.25f + dt);
     kf->p_anchor += alpha_anc * (kf->p - kf->p_anchor);
-    kf->vm = (kf->p - kf->p_anchor) / 0.28f;
+    kf->vm = (kf->p - kf->p_anchor) / 0.25f;
 }
 
 static void kalman_update(kalman_state_t *kf, float z_meas, float dt_cam, float eff_tilt_deg) {
@@ -1282,42 +1297,135 @@ static void kalman_update(kalman_state_t *kf, float z_meas, float dt_cam, float 
         kalman_reset(kf, z_meas);
         return;
     }
-    if (dt_cam < 0.020f) dt_cam = 0.020f;
+    if (dt_cam < 0.015f) dt_cam = 0.015f;
     if (dt_cam > 0.200f) dt_cam = 0.200f;
 
-    // Frame-to-frame optical velocity over actual camera interval dt_cam
+    // Sub-pixel refined camera position -> linear, zero-deadband optical velocity
     float dz = z_meas - kf->last_z;
     kf->last_z = z_meas;
     float v_opt = dz / dt_cam;
-    if (v_opt >  280.0f) v_opt =  280.0f;
-    if (v_opt < -280.0f) v_opt = -280.0f;
+    if (v_opt >  320.0f) v_opt =  320.0f;
+    if (v_opt < -320.0f) v_opt = -320.0f;
 
-    // Sub-pixel quantization deadband when ball is nearly still (1 grid px = 1.06mm; prevents 48 mm/s spikes at 45Hz)
-    if (fabsf(dz) < 1.15f && fabsf(kf->v) < 12.0f) {
-        v_opt *= 0.25f;
-    }
-
-    // Frame-rate-invariant optical velocity & position smoothing (tau_v = 32ms, tau_p = 8ms):
-    // Matches the exact calm bandwidth of 22.5Hz while rejecting 45Hz single-pixel quantization steps!
     float v_prev = kf->v;
-    float alpha_v = dt_cam / (0.032f + dt_cam);
-    float alpha_p = dt_cam / (0.008f + dt_cam);
+    float alpha_v = dt_cam / (0.022f + dt_cam);
+    float alpha_p = dt_cam / (0.005f + dt_cam);
     kf->v = (1.0f - alpha_v) * kf->v + alpha_v * v_opt;
     kf->p = (1.0f - alpha_p) * kf->p + alpha_p * z_meas;
 
-    if (kf->v >  280.0f) kf->v =  280.0f;
-    if (kf->v < -280.0f) kf->v = -280.0f;
+    if (kf->v >  320.0f) kf->v =  320.0f;
+    if (kf->v < -320.0f) kf->v = -320.0f;
 
-    // True optical acceleration & unmodeled acceleration observer
     float a_obs = (kf->v - v_prev) / dt_cam;
-    if (a_obs >  350.0f) a_obs =  350.0f;
-    if (a_obs < -350.0f) a_obs = -350.0f;
+    if (a_obs >  400.0f) a_obs =  400.0f;
+    if (a_obs < -400.0f) a_obs = -400.0f;
     kf->a_est += 0.35f * (a_obs - kf->a_est);
 
-    if (fabsf(eff_tilt_deg - kf->phys_tilt) < 0.28f && fabsf(kf->vm) >= 4.0f && fabsf(kf->v) < 75.0f) {
+    if (fabsf(eff_tilt_deg - kf->phys_tilt) < 0.30f && fabsf(kf->vm) >= 3.5f && fabsf(kf->v) < 85.0f) {
         kf->a_unflat += 0.25f * ((kf->a_est - kf->last_a_model) - kf->a_unflat);
     } else {
         kf->a_unflat *= 0.85f;
+    }
+}
+
+// ============================================================================
+// CONTINUOUS C1/C2 PARAMETRIC & QUADRATIC-BEZIER TRICK TRAJECTORY ENGINE
+// Matches exact geometric overlays rendered in Web UI while guaranteeing
+// physically feasible parabolic turns at polygon/pentagram corners.
+// ============================================================================
+static void eval_trick_curve(const char *path, float s, float R,
+                             float *px, float *py, float *period_out, float *ds_dt_base) {
+    if (strcmp(path, "circle") == 0) {
+        *period_out = 2.0f * (float)M_PI;
+        *ds_dt_base = 0.88f;
+        *px = R * cosf(s);
+        *py = R * sinf(s);
+    } else if (strcmp(path, "figure8") == 0) {
+        // Exact Bernoulli Lemniscate matching Web UI overlay
+        *period_out = 2.0f * (float)M_PI;
+        *ds_dt_base = 0.72f;
+        float cs = cosf(s);
+        float sn = sinf(s);
+        float denom = 1.0f + cs * cs;
+        *px = (R * 1.15f) * sn / denom;
+        *py = (R * 1.30f) * sn * cs / denom;
+    } else if (strcmp(path, "spiral") == 0) {
+        // Exact 7*pi Breathing Spiral matching Web UI overlay
+        *period_out = 7.0f * (float)M_PI;
+        float r_frac = 0.26f + 0.74f * (0.5f - 0.5f * cosf(s * (2.0f / 7.0f)));
+        float r = R * r_frac;
+        *ds_dt_base = 0.92f / (0.55f + 0.50f * r_frac);
+        *px = r * cosf(s);
+        *py = r * sinf(s);
+    } else {
+        // C1 Quadratic-Bezier Rounded Polygon / Pentagram Star (square, triangle, star)
+        int N = 4;
+        float vx[5], vy[5];
+        float c = 0.20f;
+        float v_straight = 26.0f;
+
+        if (strcmp(path, "triangle") == 0) {
+            N = 3;
+            vx[0] = 0.0f;            vy[0] = R;
+            vx[1] = -0.8660254f * R; vy[1] = -0.5f * R;
+            vx[2] =  0.8660254f * R; vy[2] = -0.5f * R;
+            c = 0.20f;
+            v_straight = 25.0f;
+        } else if (strcmp(path, "star") == 0) {
+            N = 5;
+            static const int STAR_ORDER[5] = {0, 2, 4, 1, 3};
+            for (int k = 0; k < 5; k++) {
+                float ang = 0.5f * (float)M_PI + (float)STAR_ORDER[k] * (2.0f * (float)M_PI / 5.0f);
+                vx[k] = R * cosf(ang);
+                vy[k] = R * sinf(ang);
+            }
+            c = 0.18f;
+            v_straight = 26.0f;
+        } else {
+            // Default "square"
+            N = 4;
+            float L = R * 0.90f;
+            vx[0] = -L; vy[0] = -L;
+            vx[1] =  L; vy[1] = -L;
+            vx[2] =  L; vy[2] =  L;
+            vx[3] = -L; vy[3] =  L;
+            c = 0.20f;
+            v_straight = 26.0f;
+        }
+
+        *period_out = (float)N;
+        float edge_dx = vx[1] - vx[0];
+        float edge_dy = vy[1] - vy[0];
+        float edge_len = fmaxf(12.0f, sqrtf(edge_dx * edge_dx + edge_dy * edge_dy));
+        *ds_dt_base = v_straight / edge_len;
+
+        float sw = fmodf(s, (float)N);
+        if (sw < 0.0f) sw += (float)N;
+        int k = (int)floorf(sw);
+        if (k >= N) k = N - 1;
+        float u = sw - (float)k;
+
+        int k1 = (k + 1) % N;
+        int k2 = (k + 2) % N;
+
+        float ax = (1.0f - c) * vx[k]  + c * vx[k1];
+        float ay = (1.0f - c) * vy[k]  + c * vy[k1];
+        float bx = c * vx[k]  + (1.0f - c) * vx[k1];
+        float by = c * vy[k]  + (1.0f - c) * vy[k1];
+        float nx = (1.0f - c) * vx[k1] + c * vx[k2];
+        float ny = (1.0f - c) * vy[k1] + c * vy[k2];
+
+        float straight_u = 1.0f - 2.0f * c;
+        if (u < straight_u) {
+            float f = u / straight_u;
+            *px = ax + f * (bx - ax);
+            *py = ay + f * (by - ay);
+        } else {
+            float t = (u - straight_u) / (2.0f * c);
+            float omt = 1.0f - t;
+            *px = omt * omt * bx + 2.0f * omt * t * vx[k1] + t * t * nx;
+            *py = omt * omt * by + 2.0f * omt * t * vy[k1] + t * t * ny;
+        }
     }
 }
 
@@ -1325,7 +1433,6 @@ static void control_task(void *arg) {
     TickType_t last_wake = xTaskGetTickCount();
     int64_t last_time = esp_timer_get_time();
 
-    // State variables for rotation learning
     static float prev_eff_tx = 0.0f, prev_eff_ty = 0.0f;
     static float prev_a_obs_x = 0.0f, prev_a_obs_y = 0.0f;
 
@@ -1337,7 +1444,7 @@ static void control_task(void *arg) {
 
         // 1. Effective tilt for physics prediction (tilt relative to learned equilibrium)
         float cur_lvl_x = 0.0f, cur_lvl_y = 0.0f;
-        float dir_brk_mult = 1.08f, dir_max_spd = 20.0f;
+        float dir_brk_mult = 1.00f, dir_max_spd = 42.0f;
         if (adaptive_mode) {
             level_map_eval_params(ball_pos_x, ball_pos_y, &cur_lvl_x, &cur_lvl_y, &dir_brk_mult, &dir_max_spd);
         }
@@ -1366,121 +1473,112 @@ static void control_task(void *arg) {
         static int outlier_count = 0;
         static int drop_count = 0;
 
-            // Update physical coordinates once, filtered and consistent
-            float rx = 0.0f, ry = 0.0f;
-            if (fresh && b.found) {
-                ball_raw_x = b.x;
-                ball_raw_y = b.y;
+        float rx = 0.0f, ry = 0.0f;
+        if (fresh && b.found) {
+            ball_raw_x = b.x;
+            ball_raw_y = b.y;
 
-                float cx = (b.x - plate_cx) * CAM_MM_PER_NX;
-                float cy = -(b.y - plate_cy) * CAM_MM_PER_NY;
+            float cx = (b.x - plate_cx) * CAM_MM_PER_NX;
+            float cy = -(b.y - plate_cy) * CAM_MM_PER_NY;
 
-                if (invert_x) cx = -cx;
-                if (invert_y) cy = -cy;
+            if (invert_x) cx = -cx;
+            if (invert_y) cy = -cy;
 
-                if (swap_xy) {
-                    float tmp = cx;
-                    cx = cy;
-                    cy = tmp;
-                }
+            if (swap_xy) {
+                float tmp = cx;
+                cx = cy;
+                cy = tmp;
+            }
 
-                rx = cx;
-                ry = cy;
-                if (cam_rotation == 90) {
-                    rx = -cy;
-                    ry =  cx;
-                } else if (cam_rotation == 180) {
-                    rx = -cx;
-                    ry = -cy;
-                } else if (cam_rotation == 270) {
-                    rx =  cy;
-                    ry = -cx;
-                }
+            rx = cx;
+            ry = cy;
+            if (cam_rotation == 90) {
+                rx = -cy;
+                ry =  cx;
+            } else if (cam_rotation == 180) {
+                rx = -cx;
+                ry = -cy;
+            } else if (cam_rotation == 270) {
+                rx =  cy;
+                ry = -cx;
+            }
 
-                // Apply fine learned camera rotation decoupling (-ml_model.theta_rad)
-                if (adaptive_mode && fabsf(ml_model.theta_rad) > 0.001f) {
-                    float cos_th = cosf(-ml_model.theta_rad);
-                    float sin_th = sinf(-ml_model.theta_rad);
-                    float dec_x = cos_th * rx - sin_th * ry;
-                    float dec_y = sin_th * rx + cos_th * ry;
-                    rx = dec_x;
-                    ry = dec_y;
-                }
+            if (adaptive_mode && fabsf(ml_model.theta_rad) > 0.001f) {
+                float cos_th = cosf(-ml_model.theta_rad);
+                float sin_th = sinf(-ml_model.theta_rad);
+                float dec_x = cos_th * rx - sin_th * ry;
+                float dec_y = sin_th * rx + cos_th * ry;
+                rx = dec_x;
+                ry = dec_y;
+            }
 
-                // Ignore false detections outside the physical platform boundary
-                float plate_bound = ((plate_shape == 1) ? (plate_width_mm * 0.5f) : 78.0f) + 5.0f;
-                if (fabsf(rx) > plate_bound || fabsf(ry) > plate_bound) {
-                    b.found = false;
+            // Generous physical bound covering all 4 corners of rotated square plate (~115mm)
+            float plate_bound = fmaxf(118.0f, plate_width_mm * 0.74f);
+            if (fabsf(rx) > plate_bound || fabsf(ry) > plate_bound) {
+                b.found = false;
+            }
+        }
+
+        if (fresh && b.found) {
+            drop_count = 0;
+            if (!kf_x.initialized || !kf_y.initialized) {
+                kalman_reset(&kf_x, rx);
+                kalman_reset(&kf_y, ry);
+                outlier_count = 0;
+            } else if (is_new_frame) {
+                float dist_jump = sqrtf(powf(rx - kf_x.last_z, 2) + powf(ry - kf_y.last_z, 2));
+                if (dist_jump > 115.0f) {
+                    outlier_count++;
+                    if (outlier_count < 2) {
+                        rx = kf_x.last_z;
+                        ry = kf_y.last_z;
+                    } else {
+                        kf_x.p = rx;
+                        kf_y.p = ry;
+                        kf_x.last_z = rx;
+                        kf_y.last_z = ry;
+                        outlier_count = 0;
+                    }
+                } else {
+                    outlier_count = 0;
                 }
             }
 
-            if (fresh && b.found) {
-                drop_count = 0;
-                if (!kf_x.initialized || !kf_y.initialized) {
-                    kalman_reset(&kf_x, rx);
-                    kalman_reset(&kf_y, ry);
-                    outlier_count = 0;
-                } else if (is_new_frame) {
-                    // Compare against last raw camera measurement (never model-drifted position!)
-                    float dist_jump = sqrtf(powf(rx - kf_x.last_z, 2) + powf(ry - kf_y.last_z, 2));
-                    if (dist_jump > 105.0f) {
-                        outlier_count++;
-                        if (outlier_count < 2) {
-                            rx = kf_x.last_z;
-                            ry = kf_y.last_z;
-                        } else {
-                            kf_x.p = rx;
-                            kf_y.p = ry;
-                            kf_x.last_z = rx;
-                            kf_y.last_z = ry;
-                            outlier_count = 0;
-                        }
-                    } else {
-                        outlier_count = 0;
-                    }
-                }
+            kalman_predict(&kf_x, eff_tilt_x, dt, false);
+            kalman_predict(&kf_y, eff_tilt_y, dt, false);
 
-                // Track physical actuator lag
-                kalman_predict(&kf_x, eff_tilt_x, dt, false);
-                kalman_predict(&kf_y, eff_tilt_y, dt, false);
+            if (is_new_frame) {
+                kalman_update(&kf_x, rx, dt_cam, eff_tilt_x);
+                kalman_update(&kf_y, ry, dt_cam, eff_tilt_y);
+            }
 
-                // Fuse camera position & optical velocity on every new camera frame
-                if (is_new_frame) {
-                    kalman_update(&kf_x, rx, dt_cam, eff_tilt_x);
-                    kalman_update(&kf_y, ry, dt_cam, eff_tilt_y);
-                }
-
-                prev_ball_x = kf_x.p;
-                prev_ball_y = kf_y.p;
-                prev_ball_valid = true;
+            prev_ball_x = kf_x.p;
+            prev_ball_y = kf_y.p;
+            prev_ball_valid = true;
+            ball_pos_x = kf_x.p;
+            ball_pos_y = kf_y.p;
+            ball_vel_x = kf_x.v;
+            ball_vel_y = kf_y.v;
+            current_spatial_sector = get_spatial_sector(kf_x.p, kf_y.p);
+        } else {
+            drop_count++;
+            if (drop_count <= 12 && kf_x.initialized && kf_y.initialized) {
+                kalman_predict(&kf_x, eff_tilt_x, dt, true);
+                kalman_predict(&kf_y, eff_tilt_y, dt, true);
                 ball_pos_x = kf_x.p;
                 ball_pos_y = kf_y.p;
                 ball_vel_x = kf_x.v;
                 ball_vel_y = kf_y.v;
-                current_spatial_sector = get_spatial_sector(kf_x.p, kf_y.p);
             } else {
-                drop_count++;
-                if (drop_count <= 10 && kf_x.initialized && kf_y.initialized) {
-                    // Seamless dead-reckoning across brief optical dropouts (~200ms at 50Hz)
-                    kalman_predict(&kf_x, eff_tilt_x, dt, true);
-                    kalman_predict(&kf_y, eff_tilt_y, dt, true);
-                    ball_pos_x = kf_x.p;
-                    ball_pos_y = kf_y.p;
-                    ball_vel_x = kf_x.v;
-                    ball_vel_y = kf_y.v;
-                } else {
-                    prev_ball_valid = false;
-                    kf_x.initialized = false;
-                    kf_y.initialized = false;
-                    ball_vel_x = 0.0f;
-                    ball_vel_y = 0.0f;
-                }
+                prev_ball_valid = false;
+                kf_x.initialized = false;
+                kf_y.initialized = false;
+                ball_vel_x = 0.0f;
+                ball_vel_y = 0.0f;
             }
+        }
 
-            if (strcmp(system_state, "ready") == 0) {
-                // =================================================================
-            // MACHINE LEARNING CALIBRATION STATE MACHINE
-            // =================================================================
+        if (strcmp(system_state, "ready") == 0) {
             if (calib_state != CALIB_IDLE) {
                 if (calib_state == CALIB_START) {
                     auto_tilt_x = spatial_sectors[0].bias_tx;
@@ -1535,7 +1633,7 @@ static void control_task(void *arg) {
                 steppers_set_motion_command(system_state, "auto", auto_tilt_x, auto_tilt_y, z_height_offset, step_mult);
             }
             // =================================================================
-            // CLOSED-LOOP AUTO BALANCE WITH CONTINUOUS SPEED, ANGLE & FLATNESS LEARNING
+            // CLOSED-LOOP AUTO BALANCE & CONTINUOUS CONTOUR TRICK CONTROLLER
             // =================================================================
             else if (strcmp(current_mode, "auto") == 0) {
                 static int64_t last_ball_seen_us = 0;
@@ -1545,20 +1643,20 @@ static void control_task(void *arg) {
                     float speed = sqrtf(ball_vel_x * ball_vel_x + ball_vel_y * ball_vel_y);
                     float slew_gap = sqrtf(powf(eff_tilt_x - kf_x.phys_tilt, 2) + powf(eff_tilt_y - kf_y.phys_tilt, 2));
 
-                    // 0. Online Bias-Invariant Camera Rotation Decoupling Learner (only during calm interior motion)
+                    // 0. Online Bias-Invariant Camera Rotation Decoupling Learner
                     if (adaptive_mode && is_new_frame) {
-                        float ax_obs = kf_x.a_est + 0.24f * ball_vel_x;
-                        float ay_obs = kf_y.a_est + 0.24f * ball_vel_y;
+                        float ax_obs = kf_x.a_est + 0.25f * ball_vel_x;
+                        float ay_obs = kf_y.a_est + 0.25f * ball_vel_y;
                         float du_x = kf_x.phys_tilt - prev_eff_tx;
                         float du_y = kf_y.phys_tilt - prev_eff_ty;
                         float da_x = ax_obs - prev_a_obs_x;
                         float da_y = ay_obs - prev_a_obs_y;
                         float du_mag = sqrtf(du_x * du_x + du_y * du_y);
-                        if (du_mag > 0.12f && du_mag < 0.65f && slew_gap < 0.18f && r_center < 52.0f && speed < 45.0f) {
-                            float cross = (du_x * da_y - du_y * da_x) / (95.0f * fmaxf(0.05f, du_mag * du_mag));
+                        if (du_mag > 0.15f && du_mag < 0.80f && slew_gap < 0.20f && r_center < 50.0f && speed < 55.0f) {
+                            float cross = (du_x * da_y - du_y * da_x) / (93.0f * fmaxf(0.05f, du_mag * du_mag));
                             if (cross >  0.20f) cross =  0.20f;
                             if (cross < -0.20f) cross = -0.20f;
-                            ml_model.theta_rad += 0.015f * cross * dt_cam;
+                            ml_model.theta_rad += 0.012f * cross * dt_cam;
                             if (ml_model.theta_rad >  0.10f) ml_model.theta_rad =  0.10f;
                             if (ml_model.theta_rad < -0.10f) ml_model.theta_rad = -0.10f;
                         }
@@ -1568,7 +1666,7 @@ static void control_task(void *arg) {
                         prev_a_obs_y = ay_obs;
                     }
 
-                    // 1. Continuous Autonomous Trajectory Generation (Smooth Rolling Contours, Zero Point-to-Point Stops)
+                    // 1. Continuous Autonomous Trajectory Generation with Nearest-Point Phase Sync
                     static float path_gate = 1.0f;
                     static float ramp_radius_scale = 1.0f;
                     static char prev_ctrl_path[16] = "";
@@ -1579,20 +1677,34 @@ static void control_task(void *arg) {
                                             strcmp(current_path, "figure8") == 0 ||
                                             strcmp(current_path, "spiral") == 0);
 
-                    if (strcmp(current_path, prev_ctrl_path) != 0) {
+                    float safe_r_cap = (plate_shape == 1) ? fminf(42.0f, plate_width_mm * 0.5f - 34.0f) : 45.0f;
+                    if (safe_r_cap < 22.0f) safe_r_cap = 22.0f;
+                    float base_orbit_r = fminf(fmaxf(16.0f, path_radius_mm), safe_r_cap);
+
+                    if (path_needs_sync || strcmp(current_path, prev_ctrl_path) != 0) {
+                        path_needs_sync = false;
                         strncpy(prev_ctrl_path, current_path, sizeof(prev_ctrl_path) - 1);
-                        path_gate = 1.0f;
+                        path_gate = 0.65f;
                         if (is_smooth_orbit) {
-                            ramp_radius_scale = 0.20f;
-                            if (strcmp(current_path, "square") == 0 || strcmp(current_path, "triangle") == 0) {
-                                path_time = 0.0f;
-                            } else {
-                                float r_ball = sqrtf(ball_pos_x * ball_pos_x + ball_pos_y * ball_pos_y);
-                                path_time = (r_ball > 4.0f) ? atan2f(ball_pos_y, ball_pos_x) : 0.0f;
-                                if (path_time < 0.0f) path_time += 2.0f * (float)M_PI;
+                            ramp_radius_scale = fmaxf(0.45f, fminf(1.0f, r_center / base_orbit_r));
+                            // Find closest point on the parametric curve to current ball position (zero startup jump!)
+                            float period = 2.0f * (float)M_PI, dummy_rate = 1.0f;
+                            float tx0 = 0.0f, ty0 = 0.0f;
+                            eval_trick_curve(current_path, 0.0f, base_orbit_r * ramp_radius_scale, &tx0, &ty0, &period, &dummy_rate);
+                            float best_s = 0.0f;
+                            float best_d2 = 1e12f;
+                            const int N_SYNC = 64;
+                            for (int ks = 0; ks < N_SYNC; ks++) {
+                                float cand_s = period * ((float)ks / (float)N_SYNC);
+                                float cx_p = 0.0f, cy_p = 0.0f;
+                                eval_trick_curve(current_path, cand_s, base_orbit_r * ramp_radius_scale, &cx_p, &cy_p, &period, &dummy_rate);
+                                float d2 = (cx_p - ball_pos_x) * (cx_p - ball_pos_x) + (cy_p - ball_pos_y) * (cy_p - ball_pos_y);
+                                if (d2 < best_d2) {
+                                    best_d2 = d2;
+                                    best_s = cand_s;
+                                }
                             }
-                            integral_err_x = 0.0f;
-                            integral_err_y = 0.0f;
+                            path_time = best_s;
                         } else {
                             ramp_radius_scale = 1.0f;
                         }
@@ -1600,14 +1712,14 @@ static void control_task(void *arg) {
 
                     if (is_smooth_orbit) {
                         if (ramp_radius_scale < 1.0f) {
-                            ramp_radius_scale += dt * 0.85f; // Smooth ~0.95s outward spiral soft-start
+                            ramp_radius_scale += dt * 0.70f;
                             if (ramp_radius_scale > 1.0f) ramp_radius_scale = 1.0f;
                         }
                     } else {
                         ramp_radius_scale = 1.0f;
                     }
 
-                    float eff_radius_mm = path_radius_mm * ramp_radius_scale;
+                    float eff_radius_mm = base_orbit_r * ramp_radius_scale;
                     float target_vx = 0.0f, target_vy = 0.0f;
                     float target_ax = 0.0f, target_ay = 0.0f;
 
@@ -1615,245 +1727,75 @@ static void control_task(void *arg) {
                         target_x_mm = 0.0f;
                         target_y_mm = 0.0f;
                     } else if (strcmp(current_path, "free") == 0) {
-                        // Hold user-specified coordinates (target_x_mm, target_y_mm)
                         target_vx = 0.0f;
                         target_vy = 0.0f;
                         target_ax = 0.0f;
                         target_ay = 0.0f;
-                    } else if (strcmp(current_path, "circle") == 0) {
-                        float omega = 0.70f * path_speed_factor;
-                        path_time += dt * omega * path_gate;
-                        if (path_time > 2.0f * (float)M_PI) path_time -= 2.0f * (float)M_PI;
-                        target_x_mm = eff_radius_mm * cosf(path_time);
-                        target_y_mm = eff_radius_mm * sinf(path_time);
-                        target_vx   = -eff_radius_mm * omega * sinf(path_time);
-                        target_vy   =  eff_radius_mm * omega * cosf(path_time);
-                        target_ax   = -eff_radius_mm * omega * omega * cosf(path_time);
-                        target_ay   = -eff_radius_mm * omega * omega * sinf(path_time);
-                    } else if (strcmp(current_path, "figure8") == 0) {
-                        float omega = 0.58f * path_speed_factor;
-                        path_time += dt * omega * path_gate;
-                        if (path_time > 2.0f * (float)M_PI) path_time -= 2.0f * (float)M_PI;
-                        float A = eff_radius_mm * 1.05f;
-                        float B = eff_radius_mm * 0.70f;
-                        target_x_mm = A * sinf(path_time);
-                        target_y_mm = B * sinf(2.0f * path_time);
-                        target_vx   = A * omega * cosf(path_time);
-                        target_vy   = 2.0f * B * omega * cosf(2.0f * path_time);
-                        target_ax   = -A * omega * omega * sinf(path_time);
-                        target_ay   = -4.0f * B * omega * omega * sinf(2.0f * path_time);
-                    } else if (strcmp(current_path, "spiral") == 0) {
-                        float omega = 0.68f * path_speed_factor;
-                        path_time += dt * omega * path_gate;
-                        if (path_time > 8.0f * (float)M_PI) path_time -= 8.0f * (float)M_PI;
-                        float mod_p = 0.25f * path_time;
-                        float r_frac = 0.22f + 0.78f * (0.5f * (1.0f + sinf(mod_p)));
-                        float dr_dt  = 0.78f * 0.5f * cosf(mod_p) * (0.25f * omega) * eff_radius_mm;
-                        float R = eff_radius_mm * r_frac;
-                        target_x_mm = R * cosf(path_time);
-                        target_y_mm = R * sinf(path_time);
-                        target_vx   = dr_dt * cosf(path_time) - R * omega * sinf(path_time);
-                        target_vy   = dr_dt * sinf(path_time) + R * omega * cosf(path_time);
-                        target_ax   = -R * omega * omega * cosf(path_time);
-                        target_ay   = -R * omega * omega * sinf(path_time);
-                    } else if (strcmp(current_path, "square") == 0) {
-                        // Continuous Filleted Square (Rounded corners r=10.5mm, zero pauses)
-                        float half_w = (plate_shape == 1) ? (plate_width_mm * 0.5f) : 78.0f;
-                        float base_r = fminf(path_radius_mm, half_w - 24.0f);
-                        if (base_r < 18.0f) base_r = 18.0f;
-                        if (base_r > 35.0f) base_r = 35.0f;
+                    } else if (is_smooth_orbit) {
+                        float period = 2.0f * (float)M_PI;
+                        float ds_dt_base = 0.85f;
+                        float px0 = 0.0f, py0 = 0.0f;
+                        eval_trick_curve(current_path, path_time, eff_radius_mm, &px0, &py0, &period, &ds_dt_base);
 
-                        float L = base_r * 0.78f;
-                        float r_fillet = 10.5f;
-                        if (r_fillet > L * 0.48f) r_fillet = L * 0.48f;
-                        float straight_len = 2.0f * (L - r_fillet);
-                        float arc_len = 0.5f * (float)M_PI * r_fillet;
-                        float side_total = straight_len + arc_len;
-                        float P_sq = 4.0f * side_total;
-
-                        float v_roll = 18.5f * path_speed_factor;
-                        path_time += dt * v_roll * path_gate;
-                        if (path_time >= P_sq || path_time < 0.0f) path_time = fmodf(fmaxf(0.0f, path_time), P_sq);
-
-                        float s = path_time;
-                        int side_idx = (int)(s / side_total);
-                        if (side_idx > 3) side_idx = 3;
-                        float s_local = s - (float)side_idx * side_total;
-                        float d = L - r_fillet;
-                        float cx = 0.0f, cy = 0.0f;
-                        if (side_idx == 0)      { cx =  d; cy = -d; }
-                        else if (side_idx == 1) { cx =  d; cy =  d; }
-                        else if (side_idx == 2) { cx = -d; cy =  d; }
-                        else                    { cx = -d; cy = -d; }
-
-                        if (s_local < straight_len) {
-                            float u = s_local / straight_len;
-                            if (side_idx == 0) {
-                                target_x_mm = -d + u * straight_len; target_y_mm = -L;
-                                target_vx   = v_roll; target_vy   = 0.0f;
-                            } else if (side_idx == 1) {
-                                target_x_mm = L; target_y_mm = -d + u * straight_len;
-                                target_vx   = 0.0f; target_vy   = v_roll;
-                            } else if (side_idx == 2) {
-                                target_x_mm = d - u * straight_len; target_y_mm = L;
-                                target_vx   = -v_roll; target_vy   = 0.0f;
-                            } else {
-                                target_x_mm = -L; target_y_mm = d - u * straight_len;
-                                target_vx   = 0.0f; target_vy   = -v_roll;
-                            }
-                            target_ax = 0.0f;
-                            target_ay = 0.0f;
-                        } else {
-                            float arc_s = s_local - straight_len;
-                            float theta_frac = arc_s / arc_len;
-                            float start_angle = -0.5f * (float)M_PI + (float)side_idx * 0.5f * (float)M_PI;
-                            float ang = start_angle + theta_frac * 0.5f * (float)M_PI;
-                            target_x_mm = cx + r_fillet * cosf(ang);
-                            target_y_mm = cy + r_fillet * sinf(ang);
-                            target_vx   = -v_roll * sinf(ang);
-                            target_vy   =  v_roll * cosf(ang);
-                            float a_cent = (v_roll * v_roll) / r_fillet;
-                            target_ax   = -a_cent * cosf(ang);
-                            target_ay   = -a_cent * sinf(ang);
+                        float rate = ds_dt_base * path_speed_factor * path_gate;
+                        path_time += dt * rate;
+                        if (path_time >= period || path_time < 0.0f) {
+                            path_time = fmodf(path_time, period);
+                            if (path_time < 0.0f) path_time += period;
                         }
-                        target_x_mm *= ramp_radius_scale;
-                        target_y_mm *= ramp_radius_scale;
-                        target_vx   *= ramp_radius_scale;
-                        target_vy   *= ramp_radius_scale;
-                        target_ax   *= ramp_radius_scale;
-                        target_ay   *= ramp_radius_scale;
-                    } else if (strcmp(current_path, "triangle") == 0) {
-                        // Continuous Filleted Equilateral Triangle (Rounded corners r=10.0mm, zero pauses)
-                        float half_w = (plate_shape == 1) ? (plate_width_mm * 0.5f) : 78.0f;
-                        float base_r = fminf(path_radius_mm, half_w - 24.0f);
-                        if (base_r < 18.0f) base_r = 18.0f;
-                        if (base_r > 35.0f) base_r = 35.0f;
 
-                        float R_tri = base_r * 0.88f;
-                        float r_fillet = 9.5f;
-                        float r_c = R_tri - 2.0f * r_fillet;
-                        if (r_c < 4.0f) r_c = 4.0f;
-                        float L_straight = r_c * 1.73205f;
-                        float L_arc = (2.0f * (float)M_PI / 3.0f) * r_fillet;
-                        float side_len = L_straight + L_arc;
-                        float P_tri = 3.0f * side_len;
+                        // Exact central finite-difference velocity & curvature acceleration along curve
+                        float eps = 0.004f * period / (2.0f * (float)M_PI);
+                        if (eps < 0.0015f) eps = 0.0015f;
+                        float px_m = 0.0f, py_m = 0.0f, px_c = 0.0f, py_c = 0.0f, px_p = 0.0f, py_p = 0.0f, d_p = 0.0f, d_r = 0.0f;
+                        eval_trick_curve(current_path, path_time - eps, eff_radius_mm, &px_m, &py_m, &d_p, &d_r);
+                        eval_trick_curve(current_path, path_time,       eff_radius_mm, &px_c, &py_c, &d_p, &d_r);
+                        eval_trick_curve(current_path, path_time + eps, eff_radius_mm, &px_p, &py_p, &d_p, &d_r);
 
-                        float v_roll = 18.5f * path_speed_factor;
-                        path_time += dt * v_roll * path_gate;
-                        if (path_time >= P_tri || path_time < 0.0f) path_time = fmodf(fmaxf(0.0f, path_time), P_tri);
+                        float dx_ds  = (px_p - px_m) / (2.0f * eps);
+                        float dy_ds  = (py_p - py_m) / (2.0f * eps);
+                        float d2x_ds = (px_p - 2.0f * px_c + px_m) / (eps * eps);
+                        float d2y_ds = (py_p - 2.0f * py_c + py_m) / (eps * eps);
 
-                        float s = path_time;
-                        int side_idx = (int)(s / side_len);
-                        if (side_idx > 2) side_idx = 2;
-                        float s_local = s - (float)side_idx * side_len;
-
-                        static const float tri_cx[3] = { 0.0f, -0.866025f, 0.866025f };
-                        static const float tri_cy[3] = { 1.0f, -0.5f, -0.5f };
-                        static const float tri_edge_dir[3] = { 4.0f * (float)M_PI / 3.0f, 0.0f, 2.0f * (float)M_PI / 3.0f };
-                        static const float tri_arc_end[3] = { 5.0f * (float)M_PI / 6.0f, 3.0f * (float)M_PI / 2.0f, (float)M_PI / 6.0f };
-
-                        float ccx = r_c * tri_cx[side_idx];
-                        float ccy = r_c * tri_cy[side_idx];
-
-                        if (s_local < L_arc) {
-                            float u = s_local / L_arc;
-                            float start_ang = tri_arc_end[side_idx] - (2.0f * (float)M_PI / 3.0f);
-                            float ang = start_ang + u * (2.0f * (float)M_PI / 3.0f);
-                            target_x_mm = ccx + r_fillet * cosf(ang);
-                            target_y_mm = ccy + r_fillet * sinf(ang);
-                            target_vx   = -v_roll * sinf(ang);
-                            target_vy   =  v_roll * cosf(ang);
-                            float a_cent = (v_roll * v_roll) / r_fillet;
-                            target_ax   = -a_cent * cosf(ang);
-                            target_ay   = -a_cent * sinf(ang);
-                        } else {
-                            float s_line = s_local - L_arc;
-                            float dir = tri_edge_dir[side_idx];
-                            float x0 = ccx + r_fillet * cosf(tri_arc_end[side_idx]);
-                            float y0 = ccy + r_fillet * sinf(tri_arc_end[side_idx]);
-                            target_x_mm = x0 + s_line * cosf(dir);
-                            target_y_mm = y0 + s_line * sinf(dir);
-                            target_vx   = v_roll * cosf(dir);
-                            target_vy   = v_roll * sinf(dir);
-                            target_ax   = 0.0f;
-                            target_ay   = 0.0f;
-                        }
-                        target_x_mm *= ramp_radius_scale;
-                        target_y_mm *= ramp_radius_scale;
-                        target_vx   *= ramp_radius_scale;
-                        target_vy   *= ramp_radius_scale;
-                        target_ax   *= ramp_radius_scale;
-                        target_ay   *= ramp_radius_scale;
-                    } else if (strcmp(current_path, "star") == 0) {
-                        // Continuous Harmonic 5-Lobed Star (Infinite-order smooth C-infinity, zero pauses)
-                        float half_w = (plate_shape == 1) ? (plate_width_mm * 0.5f) : 78.0f;
-                        float base_r = fminf(path_radius_mm, half_w - 24.0f);
-                        if (base_r < 18.0f) base_r = 18.0f;
-                        if (base_r > 35.0f) base_r = 35.0f;
-
-                        float R0 = (base_r * ramp_radius_scale) * 0.70f;
-                        float beta = 0.32f;
-                        float omega = 0.48f * path_speed_factor;
-                        path_time += dt * omega * path_gate;
-                        if (path_time > 2.0f * (float)M_PI) path_time -= 2.0f * (float)M_PI;
-
-                        float th = path_time;
-                        float cos5 = cosf(5.0f * th);
-                        float sin5 = sinf(5.0f * th);
-                        float r = R0 * (1.0f + beta * cos5);
-                        float dr = -5.0f * R0 * beta * sin5;
-                        float d2r = -25.0f * R0 * beta * cos5;
-
-                        target_x_mm = r * cosf(th);
-                        target_y_mm = r * sinf(th);
-                        target_vx   = omega * (dr * cosf(th) - r * sinf(th));
-                        target_vy   = omega * (dr * sinf(th) + r * cosf(th));
-                        target_ax   = omega * omega * ((d2r - r) * cosf(th) - 2.0f * dr * sinf(th));
-                        target_ay   = omega * omega * ((d2r - r) * sinf(th) + 2.0f * dr * cosf(th));
+                        target_x_mm = px_c;
+                        target_y_mm = py_c;
+                        target_vx   = dx_ds * rate;
+                        target_vy   = dy_ds * rate;
+                        target_ax   = d2x_ds * (rate * rate);
+                        target_ay   = d2y_ds * (rate * rate);
                     }
 
-                    // Scale moving-target feedforward by the gate so it is consistent with the slowed target
-                    if (is_smooth_orbit) {
-                        target_vx *= path_gate; target_vy *= path_gate;
-                        target_ax *= path_gate * path_gate; target_ay *= path_gate * path_gate;
-                    }
-
-                    // 2. Position & relative velocity errors + physics feedforward tilt
+                    // 2. Position & relative velocity errors + adaptive rabbit pacing
                     float err_x = ball_pos_x - target_x_mm;
                     float err_y = ball_pos_y - target_y_mm;
+                    float dist  = sqrtf(err_x * err_x + err_y * err_y);
                     {
-                        float lag = sqrtf(err_x * err_x + err_y * err_y);
-                        // Gentle lag gating with 0.30 floor so target slows down when ball lags, without deadlocking
-                        float want = is_smooth_orbit ? (0.30f + 0.70f * (1.0f - smoothstep_f(18.0f, 42.0f, lag))) : 1.0f;
-                        path_gate += 0.12f * (want - path_gate); // smooth, never jumps
+                        // Adaptive contour pacing: virtual rabbit waits right ahead if ball lags > 14mm
+                        float want = is_smooth_orbit ? (0.14f + 0.86f * (1.0f - smoothstep_f(14.0f, 34.0f, dist))) : 1.0f;
+                        path_gate += 0.18f * (want - path_gate);
                     }
-                    float evx   = ball_vel_x - target_vx;
-                    float evy   = ball_vel_y - target_vy;
-                    float dist      = sqrtf(err_x * err_x + err_y * err_y);
+                    float evx       = ball_vel_x - target_vx;
+                    float evy       = ball_vel_y - target_vy;
                     float rel_speed = sqrtf(evx * evx + evy * evy);
 
-                    // Continuous Forward Rolling Drive Tilt (0.20 deg along velocity tangent) + Curve Banking (target_a / 95.0)
+                    // Exact Physics Feedforward: Curve Banking (a_d / G) + Viscous Drag (mu * v_d / G) + Rolling Friction Drive
+                    const float G_PHYS = 93.0f;
+                    const float MU_DRAG = 0.25f;
                     float tgt_speed = sqrtf(target_vx * target_vx + target_vy * target_vy);
-                    float ux = (tgt_speed > 1.0f) ? (target_vx / tgt_speed) : 0.0f;
-                    float uy = (tgt_speed > 1.0f) ? (target_vy / tgt_speed) : 0.0f;
-                    float roll_drive = (is_smooth_orbit && tgt_speed > 1.0f) ? (0.20f * path_gate) : 0.0f;
-                    // Proactive speed governor & rim protection: taper drive tilt to 0 if fast or approaching edge
-                    float drive_speed_scale = 1.0f - smoothstep_f(18.0f, 32.0f, speed);
-                    float drive_rim_scale   = 1.0f - smoothstep_f(38.0f, 52.0f, r_center);
-                    roll_drive *= (drive_speed_scale * drive_rim_scale);
+                    float ux = (tgt_speed > 0.8f) ? (target_vx / tgt_speed) : 0.0f;
+                    float uy = (tgt_speed > 0.8f) ? (target_vy / tgt_speed) : 0.0f;
+                    float roll_drive = is_smooth_orbit ? (0.16f * smoothstep_f(1.5f, 9.0f, tgt_speed)) : 0.0f;
+                    float ff_tx = (target_ax + MU_DRAG * target_vx) / G_PHYS + roll_drive * ux;
+                    float ff_ty = (target_ay + MU_DRAG * target_vy) / G_PHYS + roll_drive * uy;
 
-                    float ff_tx = (target_ax / 95.0f) + roll_drive * ux;
-                    float ff_ty = (target_ay / 95.0f) + roll_drive * uy;
-
-                    // Active Dynamic Cross-Track Restoring Tilt (Perpendicular to Path)
+                    // Orthogonal Frenet Cross-Track Confinement (locks ball onto geometric contour)
                     float cross_tx = 0.0f, cross_ty = 0.0f;
                     if (is_smooth_orbit && tgt_speed > 1.0f) {
-                        // Normal vector to the left of velocity: n = (-uy, ux)
                         float e_perp  = err_x * (-uy) + err_y * ux;
                         float ev_perp = evx   * (-uy) + evy   * ux;
-                        float cross_restore = -0.018f * e_perp - 0.020f * ev_perp;
-                        if (cross_restore >  0.50f) cross_restore =  0.50f;
-                        if (cross_restore < -0.50f) cross_restore = -0.50f;
+                        float cross_restore = -0.022f * e_perp - 0.022f * ev_perp;
+                        if (cross_restore >  0.65f) cross_restore =  0.65f;
+                        if (cross_restore < -0.65f) cross_restore = -0.65f;
                         cross_tx = cross_restore * (-uy);
                         cross_ty = cross_restore * ux;
                     }
@@ -1868,39 +1810,30 @@ static void control_task(void *arg) {
                     static int64_t last_edge_mistake_time = 0;
                     static const char *DIR_NAMES[9] = {"center", "E", "NE", "N", "NW", "W", "SW", "S", "SE"};
 
-                    // Outward velocity toward plate rim (v_outward > 0 means rolling TOWARDS outer edge)
-                    float v_outward  = (r_center > 0.1f) ? ((ball_pos_x * ball_vel_x + ball_pos_y * ball_vel_y) / r_center) : 0.0f;
+                    float v_outward = (r_center > 0.1f) ? ((ball_pos_x * ball_vel_x + ball_pos_y * ball_vel_y) / r_center) : 0.0f;
 
-                    // Perimeter Inward Soft Repulsion (Active Rim Containment Wall)
+                    // Perimeter Inward Soft Containment Wall
                     float rim_tx = 0.0f, rim_ty = 0.0f;
-                    if (r_center > 54.0f && v_outward > 0.0f) {
-                        float rim_repel = 0.015f * (r_center - 54.0f) + 0.010f * fmaxf(0.0f, v_outward);
-                        if (rim_repel > 0.40f) rim_repel = 0.40f;
+                    if (r_center > 56.0f && v_outward > -2.0f) {
+                        float rim_repel = 0.022f * (r_center - 56.0f) + 0.014f * fmaxf(0.0f, v_outward);
+                        if (rim_repel > 0.70f) rim_repel = 0.70f;
                         float urx = ball_pos_x / r_center;
                         float ury = ball_pos_y / r_center;
                         rim_tx = -rim_repel * urx;
                         rim_ty = -rim_repel * ury;
                     }
 
-                    // Macro displacement velocity (0.28s anchor, immune to 1px camera noise & platform-tilt parallax)
                     float vm_x = kf_x.vm;
                     float vm_y = kf_y.vm;
                     float macro_spd = sqrtf(vm_x * vm_x + vm_y * vm_y);
-                    float vm_app_x = (fabsf(err_x) > 1.5f) ? (-copysignf(1.0f, err_x) * (vm_x - target_vx)) : 0.0f;
-                    float vm_app_y = (fabsf(err_y) > 1.5f) ? (-copysignf(1.0f, err_y) * (vm_y - target_vy)) : 0.0f;
                     float half_w = (plate_shape == 1) ? (plate_width_mm * 0.5f) : 78.0f;
 
-                    // =========================================================================
-                    // 3. CALM, BOUNDED INTERIOR LEVEL-MAP LEARNER (Zero Runaway!)
-                    // - Absorbs steady-state holding integral ONLY when settled near static target
-                    //   (!is_smooth_orbit && dist < 15mm && r_center < 22mm), so trick tracking
-                    //   or outer stiction unsticking never corrupts the learned horizontal level!
-                    // =========================================================================
+                    // 3. Fast, Bounded Interior Level-Map Learner (persists true horizontal equilibrium!)
                     if (adaptive_mode) {
-                        if (!is_smooth_orbit && dist < 35.0f && r_center < 40.0f &&
-                            speed < 4.5f && macro_spd < 3.0f && slew_gap < 0.10f) {
-                            float dlx = 0.080f * integral_err_x * dt;
-                            float dly = 0.080f * integral_err_y * dt;
+                        if (!is_smooth_orbit && dist < 28.0f && r_center < 48.0f &&
+                            speed < 14.0f && macro_spd < 10.0f && slew_gap < 0.20f) {
+                            float dlx = 0.35f * integral_err_x * dt;
+                            float dly = 0.35f * integral_err_y * dt;
                             if (fabsf(dlx) > 1e-6f || fabsf(dly) > 1e-6f) {
                                 float app_sx = 0.0f, app_sy = 0.0f;
                                 level_map_absorb(ball_pos_x, ball_pos_y, dlx, dly, &app_sx, &app_sy);
@@ -1914,7 +1847,6 @@ static void control_task(void *arg) {
                         }
                     }
 
-                    // Re-evaluate updated plate level smoothly blended at target/ball position
                     float blend_u = smoothstep_f(6.0f, 16.0f, dist);
                     float eval_x = target_x_mm + (ball_pos_x - target_x_mm) * blend_u;
                     float eval_y = target_y_mm + (ball_pos_y - target_y_mm) * blend_u;
@@ -1923,98 +1855,93 @@ static void control_task(void *arg) {
                         level_map_eval_params(eval_x, eval_y, &lvl_x, &lvl_y, &dir_brk_mult, &dir_max_spd);
                     }
 
-                    // =========================================================================
-                    // 4. SMOOTH LEAD-COMPENSATED PD + MISTAKE-LEARNED VELOCITY & DAMPING
-                    // - 75ms phase lead cancels camera + stepper filter lag.
-                    // - Connects learned sector max_approach_spd (dir_max_spd) and brake_gain_mult
-                    //   (dir_brk_mult) directly into the velocity saturation & derivative damping.
-                    // - Includes smooth stiction breakaway unsticking when the ball stalls away
-                    //   from the target so it never sits motionless on the acrylic surface.
-                    // =========================================================================
-                    float lead_t = 0.075f;
+                    // 4. Critically-Damped Lead-Compensated PD + Independent Per-Axis Stiction Breakaway
+                    float lead_t = 0.048f;
                     float pred_err_x = err_x + lead_t * evx;
                     float pred_err_y = err_y + lead_t * evy;
 
-                    float kp_eff  = (pid_kp < 0.020f) ? 0.020f : ((pid_kp > 0.032f) ? 0.032f : pid_kp);
-                    float kd_base = (pid_kd < 0.030f) ? 0.030f : ((pid_kd > 0.042f) ? 0.042f : pid_kd);
+                    float kp_eff  = (pid_kp < 0.015f) ? 0.015f : ((pid_kp > 0.085f) ? 0.085f : pid_kp);
+                    float kd_base = (pid_kd < 0.015f) ? 0.015f : ((pid_kd > 0.065f) ? 0.065f : pid_kd);
 
                     float v_raw_x = -(kp_eff / kd_base) * pred_err_x;
                     float v_raw_y = -(kp_eff / kd_base) * pred_err_y;
                     float v_raw_mag = sqrtf(v_raw_x * v_raw_x + v_raw_y * v_raw_y);
-                    float learned_v_max = adaptive_mode ? (dir_max_spd * 1.45f) : 34.0f;
-                    float v_max = is_smooth_orbit ? fmaxf(28.0f, 28.0f * path_speed_factor) : learned_v_max;
+                    float learned_v_max = adaptive_mode ? (dir_max_spd * 1.15f) : 48.0f;
+                    float v_max = is_smooth_orbit ? fmaxf(46.0f, 38.0f * path_speed_factor) : learned_v_max;
                     float scale = (v_raw_mag > 0.1f) ? (v_max * tanhf(v_raw_mag / v_max) / v_raw_mag) : 1.0f;
                     float v_des_x = v_raw_x * scale;
                     float v_des_y = v_raw_y * scale;
 
-                    // Smooth rim-aware, speed-aware & mistake-learned damping multiplier
-                    float rim_x   = (ball_pos_x * ball_vel_x > 0.0f) ? smoothstep_f(32.0f, 65.0f, fabsf(ball_pos_x)) : 0.0f;
-                    float rim_y   = (ball_pos_y * ball_vel_y > 0.0f) ? smoothstep_f(32.0f, 65.0f, fabsf(ball_pos_y)) : 0.0f;
-                    float fast_x  = smoothstep_f(38.0f, 115.0f, fabsf(evx));
-                    float fast_y  = smoothstep_f(38.0f, 115.0f, fabsf(evy));
+                    float rim_x   = (ball_pos_x * ball_vel_x > 0.0f) ? smoothstep_f(35.0f, 68.0f, fabsf(ball_pos_x)) : 0.0f;
+                    float rim_y   = (ball_pos_y * ball_vel_y > 0.0f) ? smoothstep_f(35.0f, 68.0f, fabsf(ball_pos_y)) : 0.0f;
+                    float fast_x  = smoothstep_f(45.0f, 130.0f, fabsf(evx));
+                    float fast_y  = smoothstep_f(45.0f, 130.0f, fabsf(evy));
                     float sec_brk = adaptive_mode ? dir_brk_mult : 1.0f;
-                    float kd_x    = kd_base * sec_brk * (1.0f + 0.35f * fmaxf(rim_x, fast_x));
-                    float kd_y    = kd_base * sec_brk * (1.0f + 0.35f * fmaxf(rim_y, fast_y));
+                    float kd_x    = kd_base * sec_brk * (1.0f + 0.30f * fmaxf(rim_x, fast_x));
+                    float kd_y    = kd_base * sec_brk * (1.0f + 0.30f * fmaxf(rim_y, fast_y));
 
                     float pd_x = kd_x * (v_des_x - evx);
                     float pd_y = kd_y * (v_des_y - evy);
 
-                    // Smooth Stiction Breakaway Boost: overcomes ~0.30 deg acrylic static friction when stationary away from target
+                    // Independent Per-Axis Approach-Aware Stiction Breakaway:
+                    // Unsticks stalled axes immediately even when the orthogonal axis is moving!
                     float brk_tx = 0.0f, brk_ty = 0.0f;
-                    if (dist > 2.5f && speed < 7.0f && macro_spd < 5.0f) {
-                        float stall_factor = (1.0f - smoothstep_f(1.5f, 6.5f, speed)) *
-                                             (1.0f - smoothstep_f(1.2f, 4.5f, macro_spd));
-                        float err_factor   = smoothstep_f(2.0f, 9.0f, dist);
-                        float brk_mag      = 0.48f * learned_breakaway_deg * stall_factor * err_factor;
-                        if (brk_mag > 0.36f) brk_mag = 0.36f;
-                        brk_tx = -brk_mag * (err_x / dist);
-                        brk_ty = -brk_mag * (err_y / dist);
-                        if (adaptive_mode && dist > 6.0f && speed < 2.0f && macro_spd < 1.5f) {
-                            learned_breakaway_deg = fminf(0.75f, learned_breakaway_deg + 0.015f * dt);
-                        }
+                    float v_toward_x = (fabsf(err_x) > 0.5f) ? (-copysignf(1.0f, err_x) * evx) : 10.0f;
+                    float v_toward_y = (fabsf(err_y) > 0.5f) ? (-copysignf(1.0f, err_y) * evy) : 10.0f;
+                    if (fabsf(err_x) > 1.4f && v_toward_x < 5.5f) {
+                        float sf_x = 1.0f - smoothstep_f(0.8f, 5.5f, fmaxf(0.0f, v_toward_x));
+                        float ef_x = smoothstep_f(1.2f, 6.5f, fabsf(err_x));
+                        float mag_x = fminf(0.28f, 0.85f * learned_breakaway_deg * sf_x * ef_x);
+                        brk_tx = -mag_x * copysignf(1.0f, err_x);
+                    }
+                    if (fabsf(err_y) > 1.4f && v_toward_y < 5.5f) {
+                        float sf_y = 1.0f - smoothstep_f(0.8f, 5.5f, fmaxf(0.0f, v_toward_y));
+                        float ef_y = smoothstep_f(1.2f, 6.5f, fabsf(err_y));
+                        float mag_y = fminf(0.28f, 0.85f * learned_breakaway_deg * sf_y * ef_y);
+                        brk_ty = -mag_y * copysignf(1.0f, err_y);
+                    }
+                    if (adaptive_mode && !is_smooth_orbit && dist > 5.0f && speed < 1.8f && macro_spd < 1.2f) {
+                        learned_breakaway_deg = fminf(0.42f, learned_breakaway_deg + 0.012f * dt);
                     }
 
-                    // 5. Full-Plate Anti-Overshoot Gravity Offset Integrator
-                    // - For static targets, accumulates whenever stationary away from target and unwinds on approach/crossing.
-                    // - For moving trick contours, only assists if ball stalls (< 3.5 mm/s) and decays while rolling so it never overshoots corners.
+                    // 5. Full-Plate Anti-Overshoot & Orbital Centering Gravity Integrator
                     {
-                        float clamp_ex = (err_x > 16.0f) ? 16.0f : ((err_x < -16.0f) ? -16.0f : err_x);
-                        float clamp_ey = (err_y > 16.0f) ? 16.0f : ((err_y < -16.0f) ? -16.0f : err_y);
+                        float clamp_ex = (err_x > 22.0f) ? 22.0f : ((err_x < -22.0f) ? -22.0f : err_x);
+                        float clamp_ey = (err_y > 22.0f) ? 22.0f : ((err_y < -22.0f) ? -22.0f : err_y);
                         if (is_smooth_orbit) {
-                            if (dist > 3.0f && speed < 3.5f && macro_spd < 2.5f) {
-                                integral_err_x -= 0.015f * clamp_ex * dt;
-                                integral_err_y -= 0.015f * clamp_ey * dt;
-                            } else {
-                                integral_err_x *= (1.0f - 5.0f * dt);
-                                integral_err_y *= (1.0f - 5.0f * dt);
-                            }
+                            // Gently center the mean orbit against any residual table slope (never zeroed!)
+                            integral_err_x -= 0.012f * clamp_ex * dt;
+                            integral_err_y -= 0.012f * clamp_ey * dt;
+                            integral_err_x *= (1.0f - 0.12f * dt);
+                            integral_err_y *= (1.0f - 0.12f * dt);
                         } else {
-                            if (dist > 1.2f && speed < 8.0f && macro_spd < 5.5f) {
-                                integral_err_x -= 0.022f * clamp_ex * dt;
-                                integral_err_y -= 0.022f * clamp_ey * dt;
+                            if (fabsf(err_x) > 0.8f && fabsf(evx) < 22.0f) {
+                                integral_err_x -= 0.042f * clamp_ex * dt;
                             }
-                            if (err_x * integral_err_x > 0.0f && fabsf(err_x) > 2.5f) {
-                                integral_err_x *= (1.0f - 6.0f * dt);
-                            } else if (vm_app_x > 16.0f) {
-                                integral_err_x *= (1.0f - 3.5f * dt);
+                            if (fabsf(err_y) > 0.8f && fabsf(evy) < 22.0f) {
+                                integral_err_y -= 0.042f * clamp_ey * dt;
                             }
-                            if (err_y * integral_err_y > 0.0f && fabsf(err_y) > 2.5f) {
-                                integral_err_y *= (1.0f - 6.0f * dt);
-                            } else if (vm_app_y > 16.0f) {
-                                integral_err_y *= (1.0f - 3.5f * dt);
+                            // Fast zero-crossing & high-speed approach bleed prevents windup overshoot
+                            if (err_x * integral_err_x > 0.0f && fabsf(err_x) > 1.8f) {
+                                integral_err_x *= (1.0f - 8.0f * dt);
+                            } else if (v_toward_x > 24.0f) {
+                                integral_err_x *= (1.0f - 4.0f * dt);
+                            }
+                            if (err_y * integral_err_y > 0.0f && fabsf(err_y) > 1.8f) {
+                                integral_err_y *= (1.0f - 8.0f * dt);
+                            } else if (v_toward_y > 24.0f) {
+                                integral_err_y *= (1.0f - 4.0f * dt);
                             }
                         }
-                        float max_int = is_smooth_orbit ? 0.25f : 0.55f;
+                        float max_int = 0.65f;
                         if (integral_err_x >  max_int) integral_err_x =  max_int;
                         if (integral_err_x < -max_int) integral_err_x = -max_int;
                         if (integral_err_y >  max_int) integral_err_y =  max_int;
                         if (integral_err_y < -max_int) integral_err_y = -max_int;
                     }
 
-                    // =========================================================================
-                    // 6. DEEP LEARNING FROM MISTAKES (Bounded within Nyquist-Safe Window!)
-                    // =========================================================================
-                    if (adaptive_mode) {
+                    // 6. Episodic Mistake & Settling Learner (only during static target hold)
+                    if (adaptive_mode && !is_smooth_orbit) {
                         if (!trial_in_progress && dist > 18.0f) {
                             trial_in_progress = true;
                             trial_came_close = false;
@@ -2026,57 +1953,50 @@ static void control_task(void *arg) {
                             level_map_dirty = true;
                         }
                         if (trial_in_progress) {
-                            if (dist < 12.0f) trial_came_close = true;
-                            if (trial_came_close && !trial_overshot && dist > 18.0f) {
+                            if (dist < 10.0f) trial_came_close = true;
+                            if (trial_came_close && !trial_overshot && dist > 20.0f) {
                                 trial_overshot = true;
                                 spatial_sectors[trial_start_sector].mistakes++;
                                 total_mistakes_count++;
                                 float *m = &spatial_sectors[trial_start_sector].brake_gain_mult;
-                                *m = fminf(1.25f, *m + 0.025f);
+                                *m = fminf(1.28f, *m + 0.025f);
                                 float *sp = &spatial_sectors[trial_start_sector].max_approach_spd;
-                                *sp = fmaxf(16.0f, *sp - 0.8f);
-                                learned_breakaway_deg = fmaxf(0.38f, learned_breakaway_deg - 0.015f);
+                                *sp = fmaxf(28.0f, *sp - 1.2f);
+                                learned_breakaway_deg = fmaxf(0.18f, learned_breakaway_deg - 0.015f);
                                 level_map_dirty = true;
                                 snprintf(ml_last_lesson_msg, sizeof(ml_last_lesson_msg),
                                          "Overshoot from %s -> brk %.2fx, safeSpd %.0fmm/s learned",
                                          DIR_NAMES[trial_start_sector], *m, *sp);
                             }
-                            if (trial_overshot && dist > 25.0f) trial_in_progress = false;
+                            if (trial_overshot && dist > 28.0f) trial_in_progress = false;
                         }
 
-                        bool edge_runaway = false;
-                        if (plate_shape == 1) {
-                            edge_runaway = (fmaxf(fabsf(ball_pos_x), fabsf(ball_pos_y)) > (half_w - 16.0f)) &&
-                                           ((ball_pos_x * ball_vel_x > 0.0f && fabsf(ball_vel_x) > 16.0f) ||
-                                            (ball_pos_y * ball_vel_y > 0.0f && fabsf(ball_vel_y) > 16.0f));
-                        } else {
-                            edge_runaway = (r_center > 64.0f && v_outward > 18.0f);
-                        }
+                        bool edge_runaway = (r_center > (half_w - 12.0f) && v_outward > 25.0f);
                         if (edge_runaway && (now - last_edge_mistake_time > 1500000)) {
                             last_edge_mistake_time = now;
                             int edge_sec = get_spatial_sector(ball_pos_x, ball_pos_y);
                             spatial_sectors[edge_sec].mistakes++;
                             total_mistakes_count++;
-                            spatial_sectors[edge_sec].brake_gain_mult = fminf(1.25f, spatial_sectors[edge_sec].brake_gain_mult + 0.025f);
-                            spatial_sectors[edge_sec].max_approach_spd = fmaxf(16.0f, spatial_sectors[edge_sec].max_approach_spd - 0.8f);
+                            spatial_sectors[edge_sec].brake_gain_mult = fminf(1.28f, spatial_sectors[edge_sec].brake_gain_mult + 0.025f);
+                            spatial_sectors[edge_sec].max_approach_spd = fmaxf(28.0f, spatial_sectors[edge_sec].max_approach_spd - 1.2f);
                             level_map_dirty = true;
                             snprintf(ml_last_lesson_msg, sizeof(ml_last_lesson_msg),
                                      "Fast edge catch at %s (%.0fmm/s) -> brk %.2fx, safeSpd %.0fmm/s",
                                      DIR_NAMES[edge_sec], speed, spatial_sectors[edge_sec].brake_gain_mult, spatial_sectors[edge_sec].max_approach_spd);
                         }
 
-                        if (dist <= 8.5f && rel_speed < 8.0f) {
+                        if (dist <= 7.5f && rel_speed < 8.0f) {
                             if (settled_start_time == 0) {
                                 settled_start_time = now;
-                            } else if (trial_in_progress && now - settled_start_time > 400000) {
+                            } else if (trial_in_progress && now - settled_start_time > 350000) {
                                 trial_in_progress = false;
                                 spatial_sectors[trial_start_sector].successes++;
                                 total_success_count++;
-                                if (!trial_overshot && rel_speed < 3.0f) {
+                                if (!trial_overshot && rel_speed < 4.0f) {
                                     float *m = &spatial_sectors[trial_start_sector].brake_gain_mult;
-                                    *m = fmaxf(1.02f, *m - 0.01f);
+                                    *m = fmaxf(1.00f, *m - 0.01f);
                                     float *sp = &spatial_sectors[trial_start_sector].max_approach_spd;
-                                    *sp = fminf(24.0f, *sp + 0.4f);
+                                    *sp = fminf(48.0f, *sp + 0.6f);
                                 }
                                 level_map_dirty = true;
                                 uint32_t tot = total_success_count + total_mistakes_count;
@@ -2097,18 +2017,16 @@ static void control_task(void *arg) {
                         }
                     }
 
-                    // =========================================================================
-                    // 7. CALM 2D VECTOR TILT ENVELOPE & SMOOTH VECTOR SLEW CONTROLLER
-                    // =========================================================================
+                    // 7. Crisp 2D Vector Tilt Envelope & Fast Zero-Overshoot Slew Controller
                     float dyn_tx = ff_tx + pd_x + cross_tx + rim_tx + brk_tx + integral_err_x;
                     float dyn_ty = ff_ty + pd_y + cross_ty + rim_ty + brk_ty + integral_err_y;
 
-                    bool brk_x = (fabsf(ball_vel_x) > 26.0f && dyn_tx * ball_vel_x < 0.0f);
-                    bool brk_y = (fabsf(ball_vel_y) > 26.0f && dyn_ty * ball_vel_y < 0.0f);
+                    bool brk_x = (fabsf(ball_vel_x) > 25.0f && dyn_tx * ball_vel_x < 0.0f);
+                    bool brk_y = (fabsf(ball_vel_y) > 25.0f && dyn_ty * ball_vel_y < 0.0f);
                     bool is_braking = (brk_x || brk_y);
 
-                    float user_max = (pid_max_tilt < 1.35f) ? 1.35f : ((pid_max_tilt > 2.20f) ? 2.20f : pid_max_tilt);
-                    float max_tilt_mag = is_braking ? fminf(1.85f, user_max) : (is_smooth_orbit ? fminf(1.45f, user_max * 0.85f) : fminf(1.55f, user_max * 0.90f));
+                    float user_max = (pid_max_tilt < 1.35f) ? 1.35f : ((pid_max_tilt > 2.40f) ? 2.40f : pid_max_tilt);
+                    float max_tilt_mag = is_braking ? fminf(1.90f, user_max * 1.10f) : fminf(1.65f, user_max);
                     float dyn_mag = sqrtf(dyn_tx * dyn_tx + dyn_ty * dyn_ty);
                     if (dyn_mag > max_tilt_mag && dyn_mag > 0.001f) {
                         float s = max_tilt_mag / dyn_mag;
@@ -2116,8 +2034,8 @@ static void control_task(void *arg) {
                         dyn_ty *= s;
                     }
 
-                    // Zero out any outward downhill tilt towards the rim if ball is near perimeter
-                    if (r_center > 54.0f) {
+                    // Prevent any outward downhill push near outer rim
+                    if (r_center > 58.0f) {
                         float rad_dot = (dyn_tx * ball_pos_x + dyn_ty * ball_pos_y) / (r_center * r_center);
                         if (rad_dot > 0.0f) {
                             dyn_tx -= rad_dot * ball_pos_x;
@@ -2128,7 +2046,7 @@ static void control_task(void *arg) {
                     float tx_des = lvl_x + dyn_tx;
                     float ty_des = lvl_y + dyn_ty;
 
-                    float slew_rate = is_braking ? 18.0f : 12.5f;
+                    float slew_rate = is_braking ? 32.0f : 24.0f;
                     float max_step = slew_rate * dt;
                     float dtx = tx_des - auto_tilt_x;
                     float dty = ty_des - auto_tilt_y;
@@ -2151,17 +2069,16 @@ static void control_task(void *arg) {
                     kf_y.initialized = false;
                     ball_vel_x = 0.0f;
                     ball_vel_y = 0.0f;
-                    integral_err_x = 0.0f;
-                    integral_err_y = 0.0f;
+                    // Preserve learned level + gentle recovery inward if ball briefly hit outer corner
                     float flat_x = adaptive_mode ? spatial_sectors[0].bias_tx : 0.0f;
                     float flat_y = adaptive_mode ? spatial_sectors[0].bias_ty : 0.0f;
                     float r_last = sqrtf(ball_pos_x * ball_pos_x + ball_pos_y * ball_pos_y);
-                    if (r_last > 55.0f && (now - last_ball_seen_us) < 2500000) {
-                        flat_x -= 0.70f * (ball_pos_x / r_last);
-                        flat_y -= 0.70f * (ball_pos_y / r_last);
+                    if (r_last > 52.0f && (now - last_ball_seen_us) < 2500000) {
+                        flat_x -= 0.85f * (ball_pos_x / r_last);
+                        flat_y -= 0.85f * (ball_pos_y / r_last);
                     }
-                    auto_tilt_x += (flat_x - auto_tilt_x) * 0.12f;
-                    auto_tilt_y += (flat_y - auto_tilt_y) * 0.12f;
+                    auto_tilt_x += (flat_x - auto_tilt_x) * 0.16f;
+                    auto_tilt_y += (flat_y - auto_tilt_y) * 0.16f;
                 }
 
                 steppers_set_motion_command(system_state, current_mode, auto_tilt_x, auto_tilt_y, z_height_offset, step_mult);

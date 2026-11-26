@@ -11,6 +11,7 @@
 #include "nvs.h"
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 
 stepper_t motors[3];
 static esp_timer_handle_t stepper_timer;
@@ -38,11 +39,11 @@ static float cur_tx = 0.0f;
 static float cur_ty = 0.0f;
 static float cur_z  = 0.0f;
 
-// Preset path parameters for rolling ball control
-static float path_dia_mm   = 150.0f; // Target roll diameter (mm)
-static float path_tilt_deg = 1.5f;   // Dynamic tilt angle (deg)
-static float path_speed    = 1.4f;   // Rotational frequency (rad/s)
-static float traj_phase    = 0.0f;   // Continuous phase accumulator (rad)
+// Preset path parameters for open-loop fallback
+static float path_dia_mm   = 150.0f;
+static float path_tilt_deg = 1.5f;
+static float path_speed    = 1.4f;
+static float traj_phase    = 0.0f;
 
 static float step_accumulator[3] = {0.0f, 0.0f, 0.0f};
 static int traj_prescaler = 0;
@@ -72,10 +73,17 @@ void tmc_write_reg(uint8_t addr, uint8_t reg, uint32_t val) {
 
 void tmc_setup(uint8_t addr) {
     tmc_write_reg(addr, 0x00, 0x000000C0);
-    tmc_write_reg(addr, 0x10, 0x000F1F10);
+    tmc_write_reg(addr, 0x10, 0x000F1F10); // IHOLD=16, IRUN=31 (100% run current)
     tmc_write_reg(addr, 0x6C, 0x10000053);
     tmc_write_reg(addr, 0x14, 0x000FFFFF);
     tmc_write_reg(addr, 0x40, SG_THRESHOLD);
+}
+
+static void tmc_set_run_current(uint8_t irun, uint8_t ihold) {
+    uint32_t val = (0x0FUL << 16) | (((uint32_t)(irun & 0x1F)) << 8) | ((uint32_t)(ihold & 0x1F));
+    for (int i = 0; i < 3; i++) {
+        tmc_write_reg(motors[i].addr, 0x10, val);
+    }
 }
 
 void steppers_set_motion_command(const char *state, const char *mode, float tx, float ty, float z, float mult) {
@@ -99,7 +107,7 @@ void stepper_timer_cb(void* arg) {
         return;
     }
 
-    float dt = 0.0001f; // 100us timer tick
+    const float dt = 0.0001f; // 100us timer tick (10 kHz)
 
     // =========================================================================
     // ---- 1kHz CONTINUOUS TRAJECTORY EVALUATION (every 10 ticks = 1ms) ----
@@ -109,26 +117,24 @@ void stepper_timer_cb(void* arg) {
         traj_prescaler = 0;
 
         if (steppers_enabled && strcmp(cmd_state, "ready") == 0) {
-            // Integrate phase continuously to guarantee zero phase jumps on speed adjustment
             traj_phase += path_speed * 0.001f;
             if (traj_phase >= 2.0f * (float)M_PI) {
                 traj_phase -= 2.0f * (float)M_PI;
             }
 
             if (strcmp(cmd_mode, "manual") == 0 || strcmp(cmd_mode, "auto") == 0) {
-                // Smooth exponential filter (alpha=0.065 at 1kHz gives tau=15ms crisp response)
-                cur_tx += (cmd_tx - cur_tx) * 0.065f;
-                cur_ty += (cmd_ty - cur_ty) * 0.065f;
-                cur_z  += (cmd_z  - cur_z)  * 0.050f;
+                // Crisp 1kHz interpolation (alpha=0.25 -> tau=3.5ms, zero sluggish lag)
+                cur_tx += (cmd_tx - cur_tx) * 0.25f;
+                cur_ty += (cmd_ty - cur_ty) * 0.25f;
+                cur_z  += (cmd_z  - cur_z)  * 0.06f;
                 steppers_set_targets(cur_tx, cur_ty, cur_z, cmd_mult);
             } else if (strcmp(cmd_mode, "circle") == 0) {
-                // Precise diameter and feed control for rolling ball
                 cur_tx = sinf(traj_phase) * path_tilt_deg;
                 cur_ty = cosf(traj_phase) * path_tilt_deg;
                 cur_z  += (cmd_z - cur_z) * 0.035f;
                 steppers_set_targets(cur_tx, cur_ty, cur_z, cmd_mult);
             } else if (strcmp(cmd_mode, "spiral") == 0) {
-                float spiral_fraction = (sinf(traj_phase * 0.25f) + 1.0f) * 0.5f; // 0.0 to 1.0
+                float spiral_fraction = (sinf(traj_phase * 0.25f) + 1.0f) * 0.5f;
                 float r = path_tilt_deg * (0.35f + 0.65f * spiral_fraction);
                 cur_tx = sinf(traj_phase) * r;
                 cur_ty = cosf(traj_phase) * r;
@@ -140,18 +146,22 @@ void stepper_timer_cb(void* arg) {
                 cur_z  += (cmd_z - cur_z) * 0.035f;
                 steppers_set_targets(cur_tx, cur_ty, cur_z, cmd_mult);
             } else if (strcmp(cmd_mode, "level") == 0) {
-                cur_tx += (0.0f - cur_tx) * 0.035f;
-                cur_ty += (0.0f - cur_ty) * 0.035f;
-                cur_z  += (0.0f - cur_z)  * 0.035f;
+                cur_tx += (0.0f - cur_tx) * 0.08f;
+                cur_ty += (0.0f - cur_ty) * 0.08f;
+                cur_z  += (0.0f - cur_z)  * 0.05f;
                 steppers_set_targets(cur_tx, cur_ty, cur_z, cmd_mult);
             }
         }
     }
 
     // =========================================================================
-    // ---- 10kHz ROBUST SYNCHRONIZED STEP CONTROLLER (PROVEN STAND-UP ENGINE) ----
+    // ---- 10kHz ZERO-OVERSHOOT ANALYTICAL SQUARE-ROOT BRAKING SERVO ----
+    // Guarantees v^2 <= 2 * a_decel * |distance| at every tick so motors
+    // NEVER overshoot target_position or enter bang-bang limit cycles.
     // =========================================================================
-    for(int i = 0; i < 3; i++) {
+    bool is_parking = (strcmp(cmd_state, "parking") == 0);
+
+    for (int i = 0; i < 3; i++) {
         stepper_t* m = &motors[i];
 
         if (m->target_velocity != 0.0f) {
@@ -164,27 +174,43 @@ void stepper_timer_cb(void* arg) {
             }
         } else {
             long distance = m->target_position - m->position;
+            long abs_dist = labs(distance);
+
+            // Use gentle torque-safe profile for 50mm standup/parking, crisp profile for active tilt control
+            bool is_macro_move = is_parking || (abs_dist > 1400);
+            float vmax  = is_macro_move ? 6500.0f  : 8000.0f;
+            float accel = is_macro_move ? 12000.0f : 28000.0f;
+            float decel = is_macro_move ? 15000.0f : 44000.0f;
+            float kp_p  = is_macro_move ? 20.0f    : 48.0f;
 
             if (distance == 0) {
-                float max_dv = ACCELERATION * dt;
-                if (m->_current_velocity > max_dv) m->_current_velocity -= max_dv;
-                else if (m->_current_velocity < -max_dv) m->_current_velocity += max_dv;
-                else m->_current_velocity = 0.0f;
-                continue;
+                float max_dv = decel * dt;
+                if (fabsf(m->_current_velocity) <= max_dv * 1.5f) {
+                    m->_current_velocity = 0.0f;
+                    step_accumulator[i] = 0.0f;
+                    continue;
+                }
+                if (m->_current_velocity > 0.0f) m->_current_velocity -= max_dv;
+                else m->_current_velocity += max_dv;
+            } else {
+                // Exact stopping-distance velocity bound: v_brake = sqrt(2 * 0.82 * decel * |d|)
+                float v_brake = sqrtf(2.0f * (0.82f * decel) * (float)abs_dist);
+                float v_prop  = (float)abs_dist * kp_p;
+                float v_mag   = (v_prop < v_brake) ? v_prop : v_brake;
+                if (v_mag > vmax) v_mag = vmax;
+
+                float desired_v = (distance > 0) ? v_mag : -v_mag;
+                float diff = desired_v - m->_current_velocity;
+
+                // Use higher braking authority when decelerating or reversing direction
+                bool braking = (m->_current_velocity * desired_v < 0.0f) ||
+                               (fabsf(desired_v) < fabsf(m->_current_velocity));
+                float max_dv = (braking ? decel : accel) * dt;
+
+                if (diff > max_dv) m->_current_velocity += max_dv;
+                else if (diff < -max_dv) m->_current_velocity -= max_dv;
+                else m->_current_velocity = desired_v;
             }
-
-            // P-controller: Kp=40 for snappy, synchronized response across all 3 motors
-            float desired_v = (float)distance * 40.0f;
-
-            if (desired_v >  MAX_SPEED) desired_v =  MAX_SPEED;
-            if (desired_v < -MAX_SPEED) desired_v = -MAX_SPEED;
-
-            // Strict acceleration ramp: prevents stalling under mechanical load
-            float diff = desired_v - m->_current_velocity;
-            float max_dv = ACCELERATION * dt;
-            if (diff > max_dv) m->_current_velocity += max_dv;
-            else if (diff < -max_dv) m->_current_velocity -= max_dv;
-            else m->_current_velocity = desired_v;
         }
 
         if (m->_current_velocity == 0.0f) continue;
@@ -194,13 +220,24 @@ void stepper_timer_cb(void* arg) {
 
         if (step_accumulator[i] >= 1.0f) {
             int steps = (int)step_accumulator[i];
-            long distance = m->target_position - m->position;
-            // Prevent overshoot in position mode
-            if (m->target_velocity == 0.0f && steps > labs(distance))
-                steps = (int)labs(distance);
-            step_accumulator[i] -= steps;
             int dir_sign = (m->_current_velocity > 0) ? 1 : -1;
-            for(int j = 0; j < steps; j++) {
+            long distance = m->target_position - m->position;
+
+            // Clamp exact arrival onto target_position when moving toward target
+            if (m->target_velocity == 0.0f && ((dir_sign > 0 && distance > 0) || (dir_sign < 0 && distance < 0))) {
+                long rem = labs(distance);
+                if (steps >= rem) {
+                    steps = (int)rem;
+                    step_accumulator[i] = 0.0f;
+                    m->_current_velocity = 0.0f;
+                } else {
+                    step_accumulator[i] -= steps;
+                }
+            } else {
+                step_accumulator[i] -= steps;
+            }
+
+            for (int j = 0; j < steps; j++) {
                 gpio_set_level(m->step_pin, 1);
                 esp_rom_delay_us(2);
                 gpio_set_level(m->step_pin, 0);
@@ -228,7 +265,7 @@ void steppers_init(void) {
     motors[1].step_pin = STEP2_PIN; motors[1].dir_pin = DIR2_PIN; motors[1].diag_pin = DIAG2_PIN; motors[1].addr = 1;
     motors[2].step_pin = STEP3_PIN; motors[2].dir_pin = DIR3_PIN; motors[2].diag_pin = DIAG3_PIN; motors[2].addr = 2;
 
-    for(int i = 0; i < 3; i++) {
+    for (int i = 0; i < 3; i++) {
         gpio_set_direction(motors[i].step_pin, GPIO_MODE_OUTPUT);
         gpio_set_direction(motors[i].dir_pin, GPIO_MODE_OUTPUT);
         gpio_set_direction(motors[i].diag_pin, GPIO_MODE_INPUT);
@@ -259,7 +296,6 @@ void steppers_enable(void) {
 void steppers_disable(void) {
     if (steppers_enabled) {
         // Smoothly return all 3 arms to HOME_POSITION (-50mm bottom stops) before cutting power
-        // so that the next stand-up starts from a repeatable, level mechanical zero!
         strncpy(cmd_state, "parking", sizeof(cmd_state)-1);
         for (int i = 0; i < 3; i++) {
             motors[i].target_velocity = 0.0f;
@@ -282,7 +318,7 @@ void steppers_disable(void) {
     }
     gpio_set_level(EN_PIN, 1);
     steppers_enabled = false;
-    for(int i = 0; i < 3; i++) {
+    for (int i = 0; i < 3; i++) {
         motors[i]._current_velocity = 0;
         motors[i].target_velocity = 0;
         step_accumulator[i] = 0.0f;
@@ -290,11 +326,11 @@ void steppers_disable(void) {
 }
 
 void steppers_emergency_stop(void) {
-    gpio_set_level(EN_PIN, 1); // Instant hardware coil power cut
+    gpio_set_level(EN_PIN, 1);
     steppers_enabled = false;
     strncpy(cmd_state, "estop", sizeof(cmd_state)-1);
     strncpy(cmd_mode, "stop", sizeof(cmd_mode)-1);
-    for(int i = 0; i < 3; i++) {
+    for (int i = 0; i < 3; i++) {
         motors[i]._current_velocity = 0;
         motors[i].target_velocity = 0;
         motors[i].target_position = motors[i].position;
@@ -302,14 +338,39 @@ void steppers_emergency_stop(void) {
     }
 }
 
-// =========================================================================
-// ---- PREVIOUS WORKING STAND-UP (CALIBRATES AT -50mm AND RAISES LEVEL 50mm) ----
-// =========================================================================
 void steppers_enable_and_standup(float multiplier) {
-    gpio_set_level(EN_PIN, 0); // Power on drivers
+    // 1. Switchless Mechanical Bottom-Stop Seating (guarantees identical level every restart!)
+    // Drive all 3 arms gently downward at reduced torque (IRUN=9/31) so all 3 arms seat flush
+    // against the physical bottom stops even after an unexpected reboot or power loss.
+    strncpy(cmd_state, "homing", sizeof(cmd_state)-1);
+    strncpy(cmd_mode, "manual", sizeof(cmd_mode)-1);
+    tmc_set_run_current(9, 6);
+    gpio_set_level(EN_PIN, 0);
     steppers_enabled = true;
 
-    // 1. Calibrate base kinematics assuming platform is resting at bottom (-50mm)
+    for (int i = 0; i < 3; i++) {
+        motors[i]._current_velocity = 0.0f;
+        motors[i].target_velocity = 0.0f;
+        step_accumulator[i] = 0.0f;
+        motors[i].position = HOME_POSITION + 6000;
+        motors[i].target_position = HOME_POSITION;
+    }
+
+    for (int wait_ms = 0; wait_ms < 2000; wait_ms += 20) {
+        bool done = true;
+        for (int i = 0; i < 3; i++) {
+            if (labs(motors[i].target_position - motors[i].position) > 4) {
+                done = false;
+            }
+        }
+        if (done) break;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    vTaskDelay(pdMS_TO_TICKS(120)); // Brief settle on bottom stops
+
+    // 2. Restore full run torque and zero all 3 encoders at the physical bottom stop
+    tmc_set_run_current(31, 16);
+
     kinematics_solve(0, 0, -50.0f, &base_th1, &base_th2, &base_th3);
     base_calibrated = true;
 
@@ -331,7 +392,7 @@ void steppers_enable_and_standup(float multiplier) {
         step_accumulator[i] = 0.0f;
     }
 
-    // 2. Set targets for level center (Z=0 raises exactly 50mm, perfectly synchronized)
+    // 3. Synchronized lift (+50mm) from the newly-seated mechanical zero
     steppers_set_targets(0.0f, 0.0f, 0.0f, multiplier);
 }
 
@@ -346,7 +407,6 @@ void steppers_set_targets(float tilt_x, float tilt_y, float z_offset, float mult
         base_calibrated = true;
     }
 
-    // Apply fine tilt trim bias
     float eff_tx = tilt_x + trim_tilt_x;
     float eff_ty = tilt_y + trim_tilt_y;
 
@@ -362,15 +422,13 @@ void steppers_set_targets(float tilt_x, float tilt_y, float z_offset, float mult
 
         float steps_per_deg = ((STEPS_PER_REV * MICROSTEPS) / 360.0f) * multiplier;
 
-        // Factory calibrated mechanical linkage offsets for physical arm variances (calibrated level: M1=450, M2=570, M3=380)
         #define CALIB_LINKAGE_M1  450
         #define CALIB_LINKAGE_M2  570
         #define CALIB_LINKAGE_M3  380
 
-        // Apply calibrated linkage baseline + user fine trims
-        motors[0].target_position = HOME_POSITION + CALIB_LINKAGE_M1 + (long)(d1 * steps_per_deg) + trim_m1;
-        motors[1].target_position = HOME_POSITION + CALIB_LINKAGE_M2 + (long)(d2 * steps_per_deg) + trim_m2;
-        motors[2].target_position = HOME_POSITION + CALIB_LINKAGE_M3 + (long)(d3 * steps_per_deg) + trim_m3;
+        motors[0].target_position = HOME_POSITION + CALIB_LINKAGE_M1 + (long)lroundf(d1 * steps_per_deg) + trim_m1;
+        motors[1].target_position = HOME_POSITION + CALIB_LINKAGE_M2 + (long)lroundf(d2 * steps_per_deg) + trim_m2;
+        motors[2].target_position = HOME_POSITION + CALIB_LINKAGE_M3 + (long)lroundf(d3 * steps_per_deg) + trim_m3;
     }
 }
 
@@ -434,7 +492,7 @@ void steppers_tick(float dt) {
 
 void steppers_home_all(void) {
     esp_timer_stop(stepper_timer);
-    for(int i = 0; i < 3; i++) {
+    for (int i = 0; i < 3; i++) {
         gpio_set_level(motors[i].dir_pin, 0);
         int64_t start_time = esp_timer_get_time();
         while (gpio_get_level(motors[i].diag_pin) == 0) {
@@ -445,7 +503,7 @@ void steppers_home_all(void) {
             esp_rom_delay_us(1000000 / HOMING_SPEED);
         }
         gpio_set_level(motors[i].dir_pin, 1);
-        for(int k = 0; k < 500; k++) {
+        for (int k = 0; k < 500; k++) {
             gpio_set_level(motors[i].step_pin, 1);
             esp_rom_delay_us(1);
             gpio_set_level(motors[i].step_pin, 0);
