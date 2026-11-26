@@ -79,13 +79,6 @@ void tmc_setup(uint8_t addr) {
     tmc_write_reg(addr, 0x40, SG_THRESHOLD);
 }
 
-static void tmc_set_run_current(uint8_t irun, uint8_t ihold) {
-    uint32_t val = (0x0FUL << 16) | (((uint32_t)(irun & 0x1F)) << 8) | ((uint32_t)(ihold & 0x1F));
-    for (int i = 0; i < 3; i++) {
-        tmc_write_reg(motors[i].addr, 0x10, val);
-    }
-}
-
 void steppers_set_motion_command(const char *state, const char *mode, float tx, float ty, float z, float mult) {
     if (state) strncpy(cmd_state, state, sizeof(cmd_state)-1);
     if (mode) strncpy(cmd_mode, mode, sizeof(cmd_mode)-1);
@@ -339,37 +332,8 @@ void steppers_emergency_stop(void) {
 }
 
 void steppers_enable_and_standup(float multiplier) {
-    // 1. Switchless Mechanical Bottom-Stop Seating (guarantees identical level every restart!)
-    // Drive all 3 arms gently downward at reduced torque (IRUN=9/31) so all 3 arms seat flush
-    // against the physical bottom stops even after an unexpected reboot or power loss.
-    strncpy(cmd_state, "homing", sizeof(cmd_state)-1);
-    strncpy(cmd_mode, "manual", sizeof(cmd_mode)-1);
-    tmc_set_run_current(9, 6);
-    gpio_set_level(EN_PIN, 0);
+    gpio_set_level(EN_PIN, 0); // Power on drivers at full 100% run current
     steppers_enabled = true;
-
-    for (int i = 0; i < 3; i++) {
-        motors[i]._current_velocity = 0.0f;
-        motors[i].target_velocity = 0.0f;
-        step_accumulator[i] = 0.0f;
-        motors[i].position = HOME_POSITION + 6000;
-        motors[i].target_position = HOME_POSITION;
-    }
-
-    for (int wait_ms = 0; wait_ms < 2000; wait_ms += 20) {
-        bool done = true;
-        for (int i = 0; i < 3; i++) {
-            if (labs(motors[i].target_position - motors[i].position) > 4) {
-                done = false;
-            }
-        }
-        if (done) break;
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-    vTaskDelay(pdMS_TO_TICKS(120)); // Brief settle on bottom stops
-
-    // 2. Restore full run torque and zero all 3 encoders at the physical bottom stop
-    tmc_set_run_current(31, 16);
 
     kinematics_solve(0, 0, -50.0f, &base_th1, &base_th2, &base_th3);
     base_calibrated = true;
@@ -392,7 +356,7 @@ void steppers_enable_and_standup(float multiplier) {
         step_accumulator[i] = 0.0f;
     }
 
-    // 3. Synchronized lift (+50mm) from the newly-seated mechanical zero
+    // Synchronized lift (+50mm) to level center
     steppers_set_targets(0.0f, 0.0f, 0.0f, multiplier);
 }
 

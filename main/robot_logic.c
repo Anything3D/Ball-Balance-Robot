@@ -60,7 +60,7 @@ float step_mult = 30.0f;
 
 // Vision detection buffers & state
 static SemaphoreHandle_t vision_lock = NULL;
-static color_range_t active_color = {5, 22, 145, 255, 80, 255, 8}; // Calibrated precision orange default
+static color_range_t active_color = {0, 24, 125, 255, 70, 255, 55}; // Anti-fragmentation orange ball default
 static detection_t current_ball = {0};
 static uint8_t sample_buf[PREVIEW_BYTES] __attribute__((aligned(64)));
 static int64_t last_frame_time = 0;
@@ -203,13 +203,16 @@ static void save_color_config_nvs(void) {
 }
 
 static void load_color_config_nvs(void) {
-    active_color = (color_range_t){5, 22, 145, 255, 80, 255, 8};
+    active_color = (color_range_t){0, 24, 125, 255, 70, 255, 55};
     nvs_handle_t my_handle;
     if (nvs_open("robot_color", NVS_READWRITE, &my_handle) == ESP_OK) {
         size_t len = sizeof(active_color);
         if (nvs_get_blob(my_handle, "color", &active_color, &len) == ESP_OK) {
-            if (active_color.s0 < 140) active_color.s0 = 145;
-            if (active_color.min_area < 6) active_color.min_area = 8;
+            // Prevent narrow fragmentation thresholds that split the ball into 11-45px slivers
+            if (active_color.h1 < 22) active_color.h1 = 24;
+            if (active_color.s0 > 130) active_color.s0 = 125;
+            if (active_color.v0 > 75) active_color.v0 = 70;
+            if (active_color.min_area < 55) active_color.min_area = 55;
         }
         nvs_set_blob(my_handle, "color", &active_color, sizeof(active_color));
         nvs_commit(my_handle);
@@ -1512,8 +1515,8 @@ static void control_task(void *arg) {
                 ry = dec_y;
             }
 
-            // Generous physical bound covering all 4 corners of rotated square plate (~115mm)
-            float plate_bound = fmaxf(118.0f, plate_width_mm * 0.74f);
+            // Reject detections outside the physical acrylic plate boundary
+            float plate_bound = fmaxf(84.0f, plate_width_mm * 0.54f);
             if (fabsf(rx) > plate_bound || fabsf(ry) > plate_bound) {
                 b.found = false;
             }

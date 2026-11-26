@@ -30,10 +30,10 @@ detection_t detect_ball_direct(const uint8_t *fb, int width, int height, color_r
     detection_t out = {0};
     if (!fb || width <= 1 || height <= 1) return out;
 
-    // Cover full rotated square platform including all 4 corners
+    // Cover acrylic platform while excluding outer camera corners (skin/background)
     const float pcx = 0.00f;
-    const float pcy = 0.00f;
-    const float max_r2 = 2.35f;
+    const float pcy = -0.04f;
+    const float max_r2 = 1.48f;
 
     // Fast pre-check for warm/orange hues (avoids integer divisions on >96% of background pixels)
     const bool fast_warm_reject = (c.h0 <= c.h1 && c.h1 <= 45 && c.v0 >= 60 && c.s0 >= 90);
