@@ -1886,8 +1886,19 @@ static void control_task(void *arg) {
                     float pd_x = kd_x * (v_des_x - evx);
                     float pd_y = kd_y * (v_des_y - evy);
 
-                    // Independent Per-Axis Approach-Aware Stiction Breakaway:
-                    // Unsticks stalled axes immediately even when the orthogonal axis is moving!
+                    // Independent Per-Axis Approach-Aware Stiction Breakaway + Adaptive Stall Ramp:
+                    // 1) Immediate small stiction kick (0.28 deg) on any stalled axis.
+                    // 2) If ball remains stuck (speed < 5 mm/s, dist > 12 mm) due to un-homed platform tilt
+                    //    or table slope, smoothly ramp extra recovery tilt (up to 2.2 deg) until it rolls!
+                    static float stall_ramp_deg = 0.0f;
+                    if (!is_smooth_orbit && dist > 12.0f && speed < 5.0f && macro_spd < 4.0f) {
+                        stall_ramp_deg = fminf(2.20f, stall_ramp_deg + 1.40f * dt);
+                    } else if (speed > 12.0f || dist < 6.0f) {
+                        stall_ramp_deg = fmaxf(0.0f, stall_ramp_deg - 4.50f * dt);
+                    } else {
+                        stall_ramp_deg = fmaxf(0.0f, stall_ramp_deg - 1.50f * dt);
+                    }
+
                     float brk_tx = 0.0f, brk_ty = 0.0f;
                     float v_toward_x = (fabsf(err_x) > 0.5f) ? (-copysignf(1.0f, err_x) * evx) : 10.0f;
                     float v_toward_y = (fabsf(err_y) > 0.5f) ? (-copysignf(1.0f, err_y) * evy) : 10.0f;
@@ -1902,6 +1913,10 @@ static void control_task(void *arg) {
                         float ef_y = smoothstep_f(1.2f, 6.5f, fabsf(err_y));
                         float mag_y = fminf(0.28f, 0.85f * learned_breakaway_deg * sf_y * ef_y);
                         brk_ty = -mag_y * copysignf(1.0f, err_y);
+                    }
+                    if (stall_ramp_deg > 0.01f && dist > 1.0f) {
+                        brk_tx -= stall_ramp_deg * (err_x / dist);
+                        brk_ty -= stall_ramp_deg * (err_y / dist);
                     }
                     if (adaptive_mode && !is_smooth_orbit && dist > 5.0f && speed < 1.8f && macro_spd < 1.2f) {
                         learned_breakaway_deg = fminf(0.42f, learned_breakaway_deg + 0.012f * dt);
@@ -2030,6 +2045,9 @@ static void control_task(void *arg) {
 
                     float user_max = (pid_max_tilt < 1.35f) ? 1.35f : ((pid_max_tilt > 2.40f) ? 2.40f : pid_max_tilt);
                     float max_tilt_mag = is_braking ? fminf(1.90f, user_max * 1.10f) : fminf(1.65f, user_max);
+                    if (stall_ramp_deg > 0.05f) {
+                        max_tilt_mag = fmaxf(max_tilt_mag, fminf(3.30f, 1.65f + stall_ramp_deg));
+                    }
                     float dyn_mag = sqrtf(dyn_tx * dyn_tx + dyn_ty * dyn_ty);
                     if (dyn_mag > max_tilt_mag && dyn_mag > 0.001f) {
                         float s = max_tilt_mag / dyn_mag;
