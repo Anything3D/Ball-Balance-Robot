@@ -99,3 +99,24 @@ Select any of the built-in continuous trajectory patterns from the **Autonomous 
 ### Smart Auto-Level & Online Learning
 - **Smart Auto-Level (`Start Auto-Level`)**: Uses the ball itself as a high-sensitivity 2-axis spirit level! Keep the ball on the plate while Auto-Level adjusts the motor trims until the ball naturally settles at `(0, 0)` with `0°` PID command, then automatically saves the result to NVS.
 - **Online Spatial Learning (`ML Learning` Toggle)**: Keeps the 9-sector spatial gravity & mistake learner active during normal operation to automatically compensate for floor tilt or local surface unevenness. Click **`Reset ML`** if you move the robot to a different table and want to re-learn from scratch.
+
+---
+
+## 6. Wireless Wi-Fi OTA Firmware Updates
+
+After the initial USB flash (which installs the `ota_0` / `ota_1` dual-partition table and rollback-enabled bootloader), you never need USB access again:
+
+1. **Build the new firmware**:
+   ```bash
+   idf.py build
+   ```
+2. **Flash over Wi-Fi** (choose either method):
+   - **Web Dashboard**: Navigate to **Setup → Wi-Fi OTA Firmware Update**, select `build/simple_video_server.bin`, and click **Upload & Flash OTA**.
+   - **Command Line**:
+     ```bash
+     python ota_flash.py <ROBOT_IP_ADDRESS> build/simple_video_server.bin
+     ```
+3. **Automatic Safety**:
+   - Stepper motors are automatically parked and disabled before flash writes begin.
+   - Firmware streams in `1024`-byte chunks over HTTP (`/api/ota/begin`, `/api/ota/chunk`, `/api/ota/end`) so it works reliably across the ESP32-C6 SDIO Wi-Fi bridge.
+   - On reboot, `esp_ota_mark_app_valid_cancel_rollback()` confirms the new partition is healthy; otherwise the bootloader rolls back to the previous working firmware.

@@ -7,6 +7,8 @@
 #include "esp_system.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_ota_ops.h"
+#include "esp_app_format.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
@@ -2151,16 +2153,312 @@ void robot_logic_init(void) {
     xTaskCreatePinnedToCore(control_task, "control_task", 4096, NULL, 5, NULL, 1);
 }
 
+static esp_err_t ota_status_handler(httpd_req_t *req) {
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+    if (running) {
+        esp_ota_get_state_partition(running, &ota_state);
+    }
+    const char *state_str = (ota_state == ESP_OTA_IMG_VALID) ? "VALID" :
+                            (ota_state == ESP_OTA_IMG_PENDING_VERIFY) ? "PENDING_VERIFY" : "OTHER";
+    const esp_app_desc_t *app = esp_app_get_description();
+
+    char resp[384];
+    snprintf(resp, sizeof(resp),
+        "{\"partition\":\"%s\",\"offset\":\"0x%lx\",\"size\":%lu,\"state\":\"%s\","
+        "\"version\":\"%s\",\"date\":\"%s\",\"time\":\"%s\","
+        "\"free_heap\":%lu,\"free_psram\":%lu}",
+        running ? running->label : "unknown",
+        running ? (unsigned long)running->address : 0UL,
+        running ? (unsigned long)running->size : 0UL,
+        state_str,
+        app ? app->version : "1.0",
+        app ? app->date : "",
+        app ? app->time : "",
+        (unsigned long)esp_get_free_heap_size(),
+        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM)
+    );
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_ota_handle_t s_ota_handle = 0;
+static const esp_partition_t *s_ota_part = NULL;
+static size_t s_ota_written = 0;
+
+static esp_err_t ota_begin_handler(httpd_req_t *req) {
+    char query[64] = {0};
+    size_t total_size = 0;
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        char val[24] = {0};
+        if (httpd_query_key_value(query, "size", val, sizeof(val)) == ESP_OK) {
+            total_size = (size_t)strtoul(val, NULL, 10);
+        }
+    }
+
+    if (s_ota_handle) {
+        esp_ota_abort(s_ota_handle);
+        s_ota_handle = 0;
+        s_ota_part = NULL;
+    }
+
+    const esp_partition_t *update_part = esp_ota_get_next_update_partition(NULL);
+    if (!update_part) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"No OTA partition found\"}");
+    }
+    if (total_size > update_part->size) {
+        httpd_resp_set_status(req, "413 Payload Too Large");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Firmware exceeds OTA partition size\"}");
+    }
+
+    // Safely park & disable stepper motors before touching flash
+    if (level_map_dirty) {
+        level_map_dirty = false;
+        ml_model_save_nvs();
+    }
+    strncpy(system_state, "ota", sizeof(system_state)-1);
+    strncpy(current_mode, "manual", sizeof(current_mode)-1);
+    calib_state = CALIB_IDLE;
+    steppers_set_motion_command(system_state, current_mode, 0, 0, 0, step_mult);
+    steppers_disable();
+
+    esp_err_t err = esp_ota_begin(update_part, OTA_WITH_SEQUENTIAL_WRITES, &s_ota_handle);
+    if (err != ESP_OK) {
+        s_ota_handle = 0;
+        ESP_LOGE("ROBOT_OTA", "esp_ota_begin failed: %s", esp_err_to_name(err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"esp_ota_begin failed\"}");
+    }
+    s_ota_part = update_part;
+    s_ota_written = 0;
+    ESP_LOGI("ROBOT_OTA", "Chunked Wi-Fi OTA started (%u bytes) -> '%s'", (unsigned)total_size, update_part->label);
+
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"partition\":\"%s\",\"chunk_size\":1024}", update_part->label);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t ota_chunk_handler(httpd_req_t *req) {
+    if (!s_ota_handle || !s_ota_part) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"OTA not started\"}");
+    }
+    if (req->content_len <= 0 || req->content_len > 8192) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Invalid chunk size (1..8192)\"}");
+    }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)req->content_len);
+    if (!buf) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Out of memory\"}");
+    }
+
+    size_t remaining = (size_t)req->content_len;
+    size_t off = 0;
+    while (remaining > 0) {
+        int r = httpd_req_recv(req, (char *)(buf + off), remaining);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) {
+            free(buf);
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Chunk recv failed\"}");
+        }
+        off += (size_t)r;
+        remaining -= (size_t)r;
+    }
+
+    esp_err_t err = esp_ota_write(s_ota_handle, buf, off);
+    free(buf);
+    if (err != ESP_OK) {
+        ESP_LOGE("ROBOT_OTA", "esp_ota_write failed: %s", esp_err_to_name(err));
+        esp_ota_abort(s_ota_handle);
+        s_ota_handle = 0;
+        s_ota_part = NULL;
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Flash write failed\"}");
+    }
+    s_ota_written += off;
+
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"written\":%u}", (unsigned)s_ota_written);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t ota_end_handler(httpd_req_t *req) {
+    if (!s_ota_handle || !s_ota_part) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"OTA not started\"}");
+    }
+
+    esp_err_t err = esp_ota_end(s_ota_handle);
+    s_ota_handle = 0;
+    if (err != ESP_OK) {
+        s_ota_part = NULL;
+        ESP_LOGE("ROBOT_OTA", "esp_ota_end failed: %s", esp_err_to_name(err));
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Invalid firmware image\"}");
+    }
+
+    err = esp_ota_set_boot_partition(s_ota_part);
+    if (err != ESP_OK) {
+        s_ota_part = NULL;
+        ESP_LOGE("ROBOT_OTA", "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Failed to set boot partition\"}");
+    }
+
+    ESP_LOGI("ROBOT_OTA", "Wi-Fi OTA succeeded (%u bytes -> %s). Rebooting...", (unsigned)s_ota_written, s_ota_part->label);
+    char resp[192];
+    snprintf(resp, sizeof(resp),
+        "{\"ok\":true,\"partition\":\"%s\",\"bytes\":%u,\"msg\":\"OTA complete, rebooting...\"}",
+        s_ota_part->label, (unsigned)s_ota_written);
+    s_ota_part = NULL;
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+
+    xTaskCreate(restart_worker_task, "ota_restart", 2048, NULL, 5, NULL);
+    return ESP_OK;
+}
+
+static esp_err_t ota_upload_handler(httpd_req_t *req) {
+    if (req->content_len <= 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Empty firmware body\"}");
+    }
+
+    const esp_partition_t *update_part = esp_ota_get_next_update_partition(NULL);
+    if (!update_part) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"No OTA partition found (flash OTA table via USB once)\"}");
+    }
+    if ((size_t)req->content_len > update_part->size) {
+        httpd_resp_set_status(req, "413 Payload Too Large");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Firmware exceeds OTA partition size\"}");
+    }
+
+    // Safely park & disable stepper motors before touching flash
+    if (level_map_dirty) {
+        level_map_dirty = false;
+        ml_model_save_nvs();
+    }
+    strncpy(system_state, "ota", sizeof(system_state)-1);
+    strncpy(current_mode, "manual", sizeof(current_mode)-1);
+    calib_state = CALIB_IDLE;
+    steppers_set_motion_command(system_state, current_mode, 0, 0, 0, step_mult);
+    steppers_disable();
+
+    esp_ota_handle_t ota_handle = 0;
+    esp_err_t err = esp_ota_begin(update_part, OTA_WITH_SEQUENTIAL_WRITES, &ota_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE("ROBOT_OTA", "esp_ota_begin failed: %s", esp_err_to_name(err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"esp_ota_begin failed\"}");
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(4096);
+    if (!buf) {
+        esp_ota_abort(ota_handle);
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Out of memory\"}");
+    }
+
+    size_t remaining = (size_t)req->content_len;
+    size_t received = 0;
+    ESP_LOGI("ROBOT_OTA", "Starting Wi-Fi OTA (%u bytes) -> partition '%s'", (unsigned)remaining, update_part->label);
+
+    while (remaining > 0) {
+        size_t to_read = (remaining > 4096) ? 4096 : remaining;
+        int r = httpd_req_recv(req, (char *)buf, to_read);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (r <= 0) {
+            ESP_LOGE("ROBOT_OTA", "OTA socket receive failed (%d)", r);
+            free(buf);
+            esp_ota_abort(ota_handle);
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Socket receive interrupted\"}");
+        }
+        err = esp_ota_write(ota_handle, buf, r);
+        if (err != ESP_OK) {
+            ESP_LOGE("ROBOT_OTA", "esp_ota_write failed: %s", esp_err_to_name(err));
+            free(buf);
+            esp_ota_abort(ota_handle);
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Flash write failed\"}");
+        }
+        remaining -= (size_t)r;
+        received += (size_t)r;
+    }
+    free(buf);
+
+    err = esp_ota_end(ota_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE("ROBOT_OTA", "esp_ota_end failed: %s", esp_err_to_name(err));
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Invalid firmware image\"}");
+    }
+
+    err = esp_ota_set_boot_partition(update_part);
+    if (err != ESP_OK) {
+        ESP_LOGE("ROBOT_OTA", "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Failed to set boot partition\"}");
+    }
+
+    ESP_LOGI("ROBOT_OTA", "Wi-Fi OTA succeeded (%u bytes -> %s). Rebooting...", (unsigned)received, update_part->label);
+    char resp[192];
+    snprintf(resp, sizeof(resp),
+        "{\"ok\":true,\"partition\":\"%s\",\"bytes\":%u,\"msg\":\"OTA complete, rebooting...\"}",
+        update_part->label, (unsigned)received);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+
+    xTaskCreate(restart_worker_task, "ota_restart", 2048, NULL, 5, NULL);
+    return ESP_OK;
+}
+
 void robot_logic_register_http_handlers(httpd_handle_t stream_httpd) {
+    // Confirm newly booted OTA firmware is healthy (cancels bootloader auto-rollback)
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+    if (running && esp_ota_get_state_partition(running, &ota_state) == ESP_OK) {
+        if (ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
+            esp_ota_mark_app_valid_cancel_rollback();
+            ESP_LOGI("ROBOT_OTA", "OTA firmware verified healthy on '%s' (rollback cancelled)", running->label);
+        }
+    }
+
     httpd_uri_t index_uri = { .uri = "/", .method = HTTP_GET, .handler = robot_ui_handler, .user_ctx = NULL };
     httpd_uri_t joystick_uri = { .uri = "/joystick", .method = HTTP_POST, .handler = joystick_handler, .user_ctx = NULL };
     httpd_uri_t telemetry_uri = { .uri = "/telemetry", .method = HTTP_GET, .handler = telemetry_handler, .user_ctx = NULL };
     httpd_uri_t preview_uri = { .uri = "/api/preview", .method = HTTP_GET, .handler = preview_handler, .user_ctx = NULL };
+    httpd_uri_t ota_get_uri = { .uri = "/api/ota", .method = HTTP_GET, .handler = ota_status_handler, .user_ctx = NULL };
+    httpd_uri_t ota_post_uri = { .uri = "/api/ota", .method = HTTP_POST, .handler = ota_upload_handler, .user_ctx = NULL };
+    httpd_uri_t ota_begin_uri = { .uri = "/api/ota/begin", .method = HTTP_POST, .handler = ota_begin_handler, .user_ctx = NULL };
+    httpd_uri_t ota_chunk_uri = { .uri = "/api/ota/chunk", .method = HTTP_POST, .handler = ota_chunk_handler, .user_ctx = NULL };
+    httpd_uri_t ota_end_uri = { .uri = "/api/ota/end", .method = HTTP_POST, .handler = ota_end_handler, .user_ctx = NULL };
 
     httpd_register_uri_handler(stream_httpd, &index_uri);
     httpd_register_uri_handler(stream_httpd, &joystick_uri);
     httpd_register_uri_handler(stream_httpd, &telemetry_uri);
     httpd_register_uri_handler(stream_httpd, &preview_uri);
+    httpd_register_uri_handler(stream_httpd, &ota_get_uri);
+    httpd_register_uri_handler(stream_httpd, &ota_post_uri);
+    httpd_register_uri_handler(stream_httpd, &ota_begin_uri);
+    httpd_register_uri_handler(stream_httpd, &ota_chunk_uri);
+    httpd_register_uri_handler(stream_httpd, &ota_end_uri);
 }
 
 void robot_camera_error(const char *msg) {

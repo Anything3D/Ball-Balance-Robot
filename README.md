@@ -117,6 +117,15 @@ Check the serial monitor for the assigned IP address and open your browser to:
 - **Live Annotated MJPEG Stream**: `http://<ROBOT_IP_ADDRESS>/api/ball/stream`
 - **Live JSON Telemetry**: `http://<ROBOT_IP_ADDRESS>/api/ball/state`
 
+### 5. Wireless Wi-Fi OTA Updates (No USB Cable Required)
+Once flashed once over USB with the dual-OTA partition table (`ota_0` / `ota_1`), you can seal the robot enclosure and push all future firmware updates wirelessly over Wi-Fi:
+- **Web UI**: Open **Setup → Wi-Fi OTA Firmware Update**, select `build/simple_video_server.bin`, and click **Upload & Flash OTA**.
+- **CLI (`ota_flash.py`)**:
+  ```bash
+  python ota_flash.py <ROBOT_IP_ADDRESS> build/simple_video_server.bin
+  ```
+- **Rollback Protection**: Built with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`; if a new firmware fails to boot or start the HTTP server, the bootloader automatically reverts to the previous working partition.
+
 👉 **Step-by-step calibration & operating instructions**: see [`docs/CALIBRATION_AND_USAGE_GUIDE.md`](docs/CALIBRATION_AND_USAGE_GUIDE.md).
 
 ---
